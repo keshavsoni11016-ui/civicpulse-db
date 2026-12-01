@@ -1,0 +1,6 @@
+{
+  "name": "CivicPulse AI – Nivaran Intelligence",
+  "description": "Grievance Root-Cause Intelligence and Repeat-Complaint Prevention platform for municipal operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
