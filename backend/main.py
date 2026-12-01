@@ -17,23 +17,42 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
-from .ai_engine import evaluate_against_ground_truth, run_analysis
-from .database import Base, DB_PATH, engine, get_db
-from .importer import (
-    COMPLAINTS_CSV,
-    GROUND_TRUTH_CSV,
-    generate_sample_dataset,
-    import_complaints_csv,
-    inspect_dataset_files,
-)
-from .models import Cluster, Complaint, Department, Recommendation, RootCause, WorkOrder, utc_now_iso
-from .schemas import (
-    ComplaintCreate,
-    ComplaintUpdate,
-    RecommendationDecision,
-    WorkOrderCreate,
-    WorkOrderUpdate,
-)
+try:
+    from .ai_engine import evaluate_against_ground_truth, run_analysis
+    from .database import Base, DB_PATH, engine, get_db
+    from .importer import (
+        COMPLAINTS_CSV,
+        GROUND_TRUTH_CSV,
+        generate_sample_dataset,
+        import_complaints_csv,
+        inspect_dataset_files,
+    )
+    from .models import Cluster, Complaint, Department, Recommendation, RootCause, WorkOrder, utc_now_iso
+    from .schemas import (
+        ComplaintCreate,
+        ComplaintUpdate,
+        RecommendationDecision,
+        WorkOrderCreate,
+        WorkOrderUpdate,
+    )
+except ImportError:
+    from ai_engine import evaluate_against_ground_truth, run_analysis
+    from database import Base, DB_PATH, engine, get_db
+    from importer import (
+        COMPLAINTS_CSV,
+        GROUND_TRUTH_CSV,
+        generate_sample_dataset,
+        import_complaints_csv,
+        inspect_dataset_files,
+    )
+    from models import Cluster, Complaint, Department, Recommendation, RootCause, WorkOrder, utc_now_iso
+    from schemas import (
+        ComplaintCreate,
+        ComplaintUpdate,
+        RecommendationDecision,
+        WorkOrderCreate,
+        WorkOrderUpdate,
+    )
 
 app = FastAPI(
     title="CivicPulse AI – Nivaran Intelligence API",

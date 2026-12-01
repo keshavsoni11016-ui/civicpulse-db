@@ -72,33 +72,24 @@ export function HotspotMapPage({ refreshSignal }: HotspotMapPageProps) {
   );
 
   useEffect(() => {
-    if (!mapContainerRef.current) return;
-    if (!mapInstanceRef.current) {
-      const map = L.map(mapContainerRef.current, {
-        center: [12.9716, 77.5946],
-        zoom: 12,
-        zoomControl: true,
-      });
-      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-        attribution: '&copy; OpenStreetMap contributors',
-        maxZoom: 19,
-      }).addTo(map);
-      layerGroupRef.current = L.layerGroup().addTo(map);
-      mapInstanceRef.current = map;
-    }
+    if (!mapContainerRef.current || mapInstanceRef.current) return;
+
+    const map = L.map(mapContainerRef.current, {
+      center: [12.9716, 77.5946],
+      zoom: 12,
+      zoomControl: true,
+    });
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 19,
+    }).addTo(map);
+    layerGroupRef.current = L.layerGroup().addTo(map);
+    mapInstanceRef.current = map;
 
     return () => {
-      // cleanup only on unmount
-    };
-  }, [mappedComplaints.length]);
-
-  useEffect(() => {
-    return () => {
-      if (mapInstanceRef.current) {
-        mapInstanceRef.current.remove();
-        mapInstanceRef.current = null;
-        layerGroupRef.current = null;
-      }
+      map.remove();
+      mapInstanceRef.current = null;
+      layerGroupRef.current = null;
     };
   }, []);
 
@@ -107,6 +98,7 @@ export function HotspotMapPage({ refreshSignal }: HotspotMapPageProps) {
     const layer = layerGroupRef.current;
     if (!map || !layer) return;
 
+    map.invalidateSize();
     layer.clearLayers();
     if (mappedComplaints.length === 0) return;
 
@@ -215,13 +207,15 @@ export function HotspotMapPage({ refreshSignal }: HotspotMapPageProps) {
       </div>
 
       {/* Leaflet Map */}
-      <div className="rounded-xl border border-slate-800/90 bg-[#0F192D] overflow-hidden">
-        {loading ? (
-          <div className="h-[480px] flex items-center justify-center text-sm text-slate-400">
+      <div className="relative rounded-xl border border-slate-800/90 bg-[#0F192D] overflow-hidden">
+        <div ref={mapContainerRef} className="h-[480px] w-full z-0" />
+        {loading && (
+          <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#0F192D]/90 text-sm text-slate-400">
             Loading map coordinates...
           </div>
-        ) : mappedComplaints.length === 0 ? (
-          <div className="h-[360px] flex flex-col items-center justify-center p-8 text-center">
+        )}
+        {!loading && mappedComplaints.length === 0 && (
+          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#0F192D]/95 p-8 text-center">
             <MapPinOff className="h-10 w-10 text-amber-400" />
             <h2 className="mt-3 text-base font-semibold text-white">Location Coordinates Unavailable</h2>
             <p className="mt-1 max-w-md text-sm text-slate-400">
@@ -229,8 +223,6 @@ export function HotspotMapPage({ refreshSignal }: HotspotMapPageProps) {
               invent synthetic map coordinates.
             </p>
           </div>
-        ) : (
-          <div ref={mapContainerRef} className="h-[480px] w-full z-0" />
         )}
       </div>
 

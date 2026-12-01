@@ -61,6 +61,30 @@ export function ReportsPage({ refreshSignal, onDataUpdated }: ReportsPageProps) 
     }
   }
 
+  const [exporting, setExporting] = useState(false);
+
+  async function handleExportCsv() {
+    setExporting(true);
+    setError(null);
+    try {
+      const res = await fetch(api.getExportUrl());
+      if (!res.ok) throw new Error(`Export failed (${res.status})`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'civicpulse_complaints_report.csv';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export CSV report.');
+    } finally {
+      setExporting(false);
+    }
+  }
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -71,14 +95,15 @@ export function ReportsPage({ refreshSignal, onDataUpdated }: ReportsPageProps) 
           </p>
         </div>
 
-        <a
-          href={api.getExportUrl()}
-          download="civicpulse_complaints_report.csv"
-          className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-500 transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
+        <button
+          type="button"
+          onClick={handleExportCsv}
+          disabled={exporting}
+          className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 self-start sm:self-auto"
         >
           <Download className="h-4 w-4" />
-          Export Complaints CSV
-        </a>
+          {exporting ? 'Exporting CSV...' : 'Export Complaints CSV'}
+        </button>
       </div>
 
       {error && (

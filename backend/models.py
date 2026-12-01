@@ -4,7 +4,10 @@ import datetime as dt
 from sqlalchemy import Column, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import relationship
 
-from .database import Base
+try:
+    from .database import Base
+except ImportError:
+    from database import Base
 
 
 def utc_now_iso() -> str:

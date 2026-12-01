@@ -612,6 +612,28 @@ async function startServer() {
         typeof body.department_name === "string" && body.department_name.trim()
           ? body.department_name.trim()
           : (existing.department_name as string);
+      const now = utcNowIso();
+      let departmentId = existing.department_id as number | null;
+      if (departmentName !== existing.department_name) {
+        let deptRow = db.prepare("SELECT id FROM departments WHERE name = ?").get(departmentName) as
+          | { id: number }
+          | undefined;
+        if (!deptRow) {
+          const code =
+            departmentName
+              .split(/\s+/)
+              .filter(Boolean)
+              .map((w) => w[0].toUpperCase())
+              .join("")
+              .slice(0, 4) || "DEPT";
+          const info = db
+            .prepare("INSERT INTO departments (name, code, created_at) VALUES (?, ?, ?)")
+            .run(departmentName, code, now);
+          deptRow = { id: Number(info.lastInsertRowid) };
+        }
+        departmentId = deptRow.id;
+      }
+
       const locationText =
         typeof body.location_text === "string" ? body.location_text.trim() || null : (existing.location_text as string | null);
       const ward = typeof body.ward === "string" ? body.ward.trim() || null : (existing.ward as string | null);
@@ -626,12 +648,11 @@ async function startServer() {
             : 0
           : (existing.is_recurring as number);
 
-      const now = utcNowIso();
       db.prepare(
         `UPDATE complaints
-         SET status = ?, priority = ?, department_name = ?, location_text = ?, ward = ?, is_recurring = ?, updated_at = ?
+         SET status = ?, priority = ?, department_id = ?, department_name = ?, location_text = ?, ward = ?, is_recurring = ?, updated_at = ?
          WHERE id = ?`
-      ).run(status, priority, departmentName, locationText, ward, isRecurring, now, id);
+      ).run(status, priority, departmentId, departmentName, locationText, ward, isRecurring, now, id);
 
       const updated = db.prepare("SELECT * FROM complaints WHERE id = ?").get(id) as Record<string, unknown>;
       res.json(formatComplaint(updated));
