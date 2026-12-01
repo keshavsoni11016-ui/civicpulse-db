@@ -34,6 +34,8 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
   const [deptFilter, setDeptFilter] = useState('All');
   const [statusFilter, setStatusFilter] = useState('All');
   const [recurringOnly, setRecurringOnly] = useState(false);
+  const [page, setPage] = useState(0);
+  const PAGE_SIZE = 50;
 
   // Add complaint modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -69,7 +71,8 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
         department: deptFilter,
         status: statusFilter,
         recurring: recurringOnly || undefined,
-        limit: 500,
+        limit: PAGE_SIZE,
+        offset: page * PAGE_SIZE,
       });
       setComplaints(res.items);
       setTotal(res.total);
@@ -81,6 +84,10 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
     } finally {
       setLoading(false);
     }
+  }, [search, deptFilter, statusFilter, recurringOnly, page]);
+
+  useEffect(() => {
+    setPage(0);
   }, [search, deptFilter, statusFilter, recurringOnly]);
 
   useEffect(() => {
@@ -267,8 +274,34 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
 
       {/* Table */}
       <div className="rounded-xl border border-slate-800/90 bg-[#0F192D]">
-        <div className="flex items-center justify-between px-5 py-3 border-b border-slate-800/80 text-xs text-slate-400">
-          <span className="font-mono-num">Showing {complaints.length} of {total} complaints</span>
+        <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3 border-b border-slate-800/80 text-xs text-slate-400">
+          <span className="font-mono-num">
+            Showing {total === 0 ? 0 : page * PAGE_SIZE + 1}–{Math.min((page + 1) * PAGE_SIZE, total)} of {total}{' '}
+            complaints
+          </span>
+          {total > PAGE_SIZE && (
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setPage((p) => Math.max(0, p - 1))}
+                disabled={page === 0}
+                className="rounded-md border border-slate-700 bg-[#08101E] px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              >
+                Previous
+              </button>
+              <span className="font-mono-num text-slate-300">
+                Page {page + 1} / {Math.max(1, Math.ceil(total / PAGE_SIZE))}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPage((p) => (p + 1) * PAGE_SIZE < total ? p + 1 : p)}
+                disabled={(page + 1) * PAGE_SIZE >= total}
+                className="rounded-md border border-slate-700 bg-[#08101E] px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+              >
+                Next
+              </button>
+            </div>
+          )}
         </div>
 
         <div className="overflow-x-auto">
@@ -594,7 +627,7 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
                       onChange={(e) => setEditDept(e.target.value)}
                       className="w-full rounded-lg border border-slate-700 bg-[#08101E] px-3 py-2 text-sm text-white focus:border-blue-500 focus:outline-none"
                     >
-                      {departments.map((d) => (
+                      {Array.from(new Set([...departments, editDept].filter(Boolean))).map((d) => (
                         <option key={d} value={d}>
                           {d}
                         </option>

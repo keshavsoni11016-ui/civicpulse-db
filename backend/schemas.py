@@ -28,8 +28,23 @@ class ComplaintUpdate(BaseModel):
     is_recurring: Optional[int] = None
 
 
+class RecommendationCreate(BaseModel):
+    root_cause_id: Optional[int] = None
+    cluster_id: Optional[int] = None
+    title: str = Field(..., min_length=3, max_length=255)
+    action_plan: str = Field(..., min_length=5)
+    target_department: str = Field(..., min_length=2, max_length=160)
+    priority: str = Field(default="High")
+    estimated_impact: Optional[str] = None
+
+
 class RecommendationDecision(BaseModel):
     action: str = Field(default="approve")
+
+
+class DatasetUpload(BaseModel):
+    fileType: str = Field(default="complaints")
+    csvContent: str = Field(..., min_length=5)
 
 
 class WorkOrderCreate(BaseModel):

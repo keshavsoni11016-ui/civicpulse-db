@@ -31,6 +31,8 @@ try:
     from .schemas import (
         ComplaintCreate,
         ComplaintUpdate,
+        DatasetUpload,
+        RecommendationCreate,
         RecommendationDecision,
         WorkOrderCreate,
         WorkOrderUpdate,
@@ -49,6 +51,8 @@ except ImportError:
     from schemas import (
         ComplaintCreate,
         ComplaintUpdate,
+        DatasetUpload,
+        RecommendationCreate,
         RecommendationDecision,
         WorkOrderCreate,
         WorkOrderUpdate,
@@ -129,6 +133,18 @@ def dataset_import() -> Dict[str, Any]:
 @app.post("/api/dataset/seed-sample")
 def dataset_seed_sample() -> Dict[str, Any]:
     return generate_sample_dataset(str(DB_PATH), total=500)
+
+
+@app.post("/api/dataset/upload")
+def dataset_upload(payload: DatasetUpload) -> Dict[str, Any]:
+    target_name = "ground_truth.csv" if payload.fileType == "ground_truth" else "complaints.csv"
+    target_path = COMPLAINTS_CSV.parent / target_name
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text(payload.csvContent, encoding="utf-8")
+    if target_name == "complaints.csv":
+        res = import_complaints_csv(str(DB_PATH), target_path)
+        return {"saved_to": f"output/{target_name}", "import_result": res}
+    return {"saved_to": f"output/{target_name}", "status": "saved"}
 
 
 @app.get("/api/dashboard/summary")
@@ -376,6 +392,38 @@ def list_recommendations(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
         }
         for r in recs
     ]
+
+
+@app.post("/api/recommendations", status_code=201)
+def create_recommendation(payload: RecommendationCreate, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    now = utc_now_iso()
+    rec = Recommendation(
+        root_cause_id=payload.root_cause_id,
+        cluster_id=payload.cluster_id,
+        title=payload.title.strip(),
+        action_plan=payload.action_plan.strip(),
+        target_department=payload.target_department.strip(),
+        priority=payload.priority,
+        estimated_impact=payload.estimated_impact,
+        status="Proposed",
+        created_at=now,
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    return {
+        "id": rec.id,
+        "root_cause_id": rec.root_cause_id,
+        "cluster_id": rec.cluster_id,
+        "title": rec.title,
+        "action_plan": rec.action_plan,
+        "target_department": rec.target_department,
+        "priority": rec.priority,
+        "estimated_impact": rec.estimated_impact,
+        "status": rec.status,
+        "reviewed_at": rec.reviewed_at,
+        "created_at": rec.created_at,
+    }
 
 
 @app.post("/api/recommendations/{rec_id}/approve")

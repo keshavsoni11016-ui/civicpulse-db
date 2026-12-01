@@ -129,6 +129,13 @@ def import_complaints_csv(db_path: str, csv_path: Optional[Path] = None) -> Dict
     col_id = _pick_col(headers, ("complaint_id", "external_id", "grievance_id", "ticket_id", "id"))
     col_title = _pick_col(headers, ("title", "subject", "summary", "issue", "complaint_title"))
     col_desc = _pick_col(headers, ("description", "complaint_text", "text", "details", "grievance", "body"))
+    if not col_title and not col_desc:
+        return {
+            "status": "error",
+            "error": f"CSV must include a 'title' or 'description' column. Found headers: {', '.join(headers)}",
+            "imported": 0,
+            "skipped_duplicates": 0,
+        }
     col_dept = _pick_col(headers, ("department", "department_name", "dept", "agency"))
     col_cat = _pick_col(headers, ("category", "sub_category", "issue_type", "type"))
     col_status = _pick_col(headers, ("status", "state", "resolution_status"))
