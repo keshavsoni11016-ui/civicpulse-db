@@ -215,7 +215,7 @@ export function DashboardPage({ refreshSignal }: DashboardPageProps) {
                     dataKey="department"
                     stroke="#94A3B8"
                     fontSize={11}
-                    width={145}
+                    width={175}
                     tickLine={false}
                   />
                   <Tooltip
