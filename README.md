@@ -57,3 +57,9 @@ Or run the convenience script:
 chmod +x start.sh
 ./start.sh
 ```
+
+## Deploying to Vercel
+
+- **Single-project full-stack deploy (recommended)**: Deploy the repository root on Vercel. `vercel.json` builds the Vite frontend into `dist/` and routes `/api/*` requests to `api/index.py` (FastAPI + SQLite in `/tmp/civicpulse.db`).
+- **Separate backend deploy**: If deploying `backend/` as its own Vercel project, `backend/vercel.json` routes all requests to `backend/main.py`; set `VITE_API_BASE_URL` on the frontend project to your backend URL.
+
