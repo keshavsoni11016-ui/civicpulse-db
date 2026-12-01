@@ -1,9 +1,11 @@
 import type {
+  AiIntelligenceData,
   AnalysisRunResult,
   ClusterItem,
   Complaint,
   DashboardSummary,
   DatasetStatus,
+  DemoScenarioResult,
   RecommendationItem,
   ReportsSummary,
   RootCauseItem,
@@ -61,11 +63,18 @@ export const api = {
       body: JSON.stringify({ fileType, csvContent }),
     }),
 
-  getDashboardSummary: () => request<DashboardSummary>('/api/dashboard/summary'),
+  getDashboardSummary: (params?: { days?: string; department?: string }) => {
+    const qs = new URLSearchParams();
+    if (params?.days && params.days !== 'all') qs.set('days', params.days);
+    if (params?.department && params.department !== 'All') qs.set('department', params.department);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<DashboardSummary>(`/api/dashboard/summary${suffix}`);
+  },
 
   getComplaints: (params?: {
     search?: string;
     department?: string;
+    ward?: string;
     status?: string;
     recurring?: boolean;
     limit?: number;
@@ -74,6 +83,7 @@ export const api = {
     const qs = new URLSearchParams();
     if (params?.search) qs.set('search', params.search);
     if (params?.department && params.department !== 'All') qs.set('department', params.department);
+    if (params?.ward && params.ward !== 'All') qs.set('ward', params.ward);
     if (params?.status && params.status !== 'All') qs.set('status', params.status);
     if (params?.recurring) qs.set('recurring', 'true');
     if (params?.limit) qs.set('limit', String(params.limit));
@@ -123,9 +133,28 @@ export const api = {
       method: 'POST',
     }),
 
+  getAiIntelligence: () => request<AiIntelligenceData>('/api/ai/intelligence'),
+
+  launchDemo: (scenario: 'road_water' | 'drain_waste' = 'road_water') =>
+    request<DemoScenarioResult>('/api/demo/launch', {
+      method: 'POST',
+      body: JSON.stringify({ scenario }),
+    }),
+
+  resetDemo: () =>
+    request<{ status: string }>('/api/demo/reset', {
+      method: 'POST',
+    }),
+
   getClusters: () => request<ClusterItem[]>('/api/clusters'),
 
   getRootCauses: () => request<RootCauseItem[]>('/api/root-causes'),
+
+  verifyRootCause: (id: number, decision: 'verify' | 'dispute' | 'reset', note?: string) =>
+    request<RootCauseItem>(`/api/root-causes/${id}/verify`, {
+      method: 'PATCH',
+      body: JSON.stringify({ decision, note }),
+    }),
 
   getRecommendations: () => request<RecommendationItem[]>('/api/recommendations'),
 

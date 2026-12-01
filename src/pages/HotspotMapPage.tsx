@@ -118,7 +118,12 @@ export function HotspotMapPage({ refreshSignal }: HotspotMapPageProps) {
       });
 
       const esc = (str: string) =>
-        str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+        str
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
 
       marker.bindPopup(
         `<div style="min-width:210px;line-height:1.45;">
@@ -141,7 +146,7 @@ export function HotspotMapPage({ refreshSignal }: HotspotMapPageProps) {
   }, [mappedComplaints]);
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-6 animate-panel-enter">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-white">Geospatial Hotspot Map</h1>
@@ -179,8 +184,15 @@ export function HotspotMapPage({ refreshSignal }: HotspotMapPageProps) {
       </div>
 
       {error && (
-        <div className="rounded-lg border border-rose-500/30 bg-rose-950/25 px-4 py-3 text-sm text-rose-300">
-          {error}
+        <div className="rounded-lg border border-rose-500/30 bg-rose-950/25 px-4 py-3 text-sm text-rose-300 flex items-center justify-between gap-3">
+          <span>{error}</span>
+          <button
+            type="button"
+            onClick={loadData}
+            className="rounded-md bg-rose-600 px-3 py-1 text-xs font-medium text-white hover:bg-rose-500 shrink-0"
+          >
+            Retry
+          </button>
         </div>
       )}
 

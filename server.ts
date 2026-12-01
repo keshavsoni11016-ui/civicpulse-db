@@ -141,12 +141,94 @@ async function runPythonJson(args: string[]): Promise<Record<string, unknown>> {
   return JSON.parse(stdout.trim()) as Record<string, unknown>;
 }
 
+function parseCsvFirstHeaderAndCount(rawText: string): { headers: string[]; rowCount: number } {
+  const text = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
+  if (!text) return { headers: [], rowCount: 0 };
+
+  const headers: string[] = [];
+  let inQuotes = false;
+  let field = "";
+  let recordIndex = 0;
+  let hasContentInRecord = false;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          if (recordIndex === 0) field += '"';
+          i += 1;
+        } else {
+          inQuotes = false;
+        }
+      } else if (recordIndex === 0) {
+        field += ch;
+      }
+      hasContentInRecord = true;
+    } else if (ch === '"') {
+      inQuotes = true;
+      hasContentInRecord = true;
+    } else if (ch === ",") {
+      if (recordIndex === 0) {
+        headers.push(field);
+        field = "";
+      }
+      hasContentInRecord = true;
+    } else if (ch === "\r" || ch === "\n") {
+      if (ch === "\r" && text[i + 1] === "\n") {
+        i += 1;
+      }
+      if (hasContentInRecord) {
+        if (recordIndex === 0) {
+          headers.push(field);
+          field = "";
+        }
+        recordIndex += 1;
+        hasContentInRecord = false;
+      }
+    } else {
+      if (recordIndex === 0) field += ch;
+      hasContentInRecord = true;
+    }
+  }
+
+  if (hasContentInRecord) {
+    if (recordIndex === 0) headers.push(field);
+    recordIndex += 1;
+  }
+
+  return {
+    headers,
+    rowCount: Math.max(0, recordIndex - 1),
+  };
+}
+
 async function inspectDatasetFiles() {
-  const res = await runPythonJson([
-    "-c",
-    `import json; from backend.importer import inspect_dataset_files; print(json.dumps(inspect_dataset_files()))`,
-  ]);
-  return res;
+  const complaintsExists = fs.existsSync(COMPLAINTS_CSV);
+  const gtExists = fs.existsSync(GROUND_TRUTH_CSV);
+  let csvColumns: string[] = [];
+  let csvRowCount = 0;
+
+  if (complaintsExists) {
+    const raw = fs.readFileSync(COMPLAINTS_CSV, "utf8");
+    const parsed = parseCsvFirstHeaderAndCount(raw);
+    csvColumns = parsed.headers;
+    csvRowCount = parsed.rowCount;
+  }
+
+  const missingFiles: string[] = [];
+  if (!complaintsExists) missingFiles.push("output/complaints.csv");
+  if (!gtExists) missingFiles.push("output/ground_truth.csv");
+
+  return {
+    complaints_csv_exists: complaintsExists,
+    ground_truth_csv_exists: gtExists,
+    complaints_csv_path: COMPLAINTS_CSV,
+    ground_truth_csv_path: GROUND_TRUTH_CSV,
+    csv_columns: csvColumns,
+    csv_row_count: csvRowCount,
+    missing_files: missingFiles,
+  };
 }
 
 async function importExistingCsvIfPresent() {
@@ -186,7 +268,12 @@ function formatComplaint(row: Record<string, unknown>) {
 }
 
 function csvEscape(val: unknown): string {
-  const s = val === null || val === undefined ? "" : String(val);
+  if (val === null || val === undefined) return "";
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  let s = String(val);
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\n\r]/.test(s)) {
     return `"${s.replace(/"/g, '""')}"`;
   }
@@ -212,6 +299,8 @@ async function startServer() {
     res.setHeader("Access-Control-Allow-Origin", "*");
     res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,PUT,DELETE,OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type,Authorization");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     if (req.method === "OPTIONS") {
       res.status(204).end();
       return;
@@ -283,6 +372,10 @@ async function startServer() {
   app.post("/api/dataset/upload", async (req, res) => {
     try {
       const { fileType, csvContent } = req.body as { fileType?: string; csvContent?: string };
+      if (fileType !== "complaints" && fileType !== "ground_truth") {
+        res.status(400).json({ error: "fileType must be 'complaints' or 'ground_truth'." });
+        return;
+      }
       if (!csvContent || typeof csvContent !== "string" || csvContent.trim().length < 5) {
         res.status(400).json({ error: "Valid CSV content is required." });
         return;
@@ -307,9 +400,41 @@ async function startServer() {
     }
   });
 
-  // 2. Dashboard Summary
-  app.get("/api/dashboard/summary", async (_req, res) => {
+  // 2. Dashboard Summary (supports optional ?days=7|14|30|all and ?department=...)
+  app.get("/api/dashboard/summary", async (req, res) => {
     try {
+      const daysParam = typeof req.query.days === "string" ? req.query.days.trim().toLowerCase() : "all";
+      const deptParam = typeof req.query.department === "string" ? req.query.department.trim() : "All";
+
+      const allDepartmentsList = (
+        db.prepare("SELECT DISTINCT department_name FROM complaints ORDER BY department_name ASC").all() as Array<{
+          department_name: string;
+        }>
+      ).map((r) => r.department_name);
+
+      const conditions: string[] = [];
+      const params: Array<string | number> = [];
+
+      if (deptParam && deptParam !== "All") {
+        conditions.push("department_name = ?");
+        params.push(deptParam);
+      }
+
+      if (daysParam === "7" || daysParam === "14" || daysParam === "30") {
+        const daysNum = Number(daysParam);
+        const maxDateRow = db
+          .prepare("SELECT MAX(substr(reported_at, 1, 10)) AS max_d FROM complaints WHERE reported_at IS NOT NULL")
+          .get() as { max_d: string | null };
+        const anchorMs = maxDateRow?.max_d ? Date.parse(`${maxDateRow.max_d}T23:59:59Z`) : Date.now();
+        const cutoffIso = new Date((Number.isFinite(anchorMs) ? anchorMs : Date.now()) - daysNum * 86400 * 1000)
+          .toISOString()
+          .slice(0, 10);
+        conditions.push("substr(reported_at, 1, 10) >= ?");
+        params.push(cutoffIso);
+      }
+
+      const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(" AND ")}` : "";
+
       const counts = db
         .prepare(
           `SELECT
@@ -317,53 +442,313 @@ async function startServer() {
             SUM(CASE WHEN status IN ('Pending', 'In Progress', 'Escalated') THEN 1 ELSE 0 END) AS pending_complaints,
             SUM(CASE WHEN status = 'Resolved' THEN 1 ELSE 0 END) AS resolved_complaints,
             SUM(CASE WHEN is_recurring = 1 THEN 1 ELSE 0 END) AS recurring_complaints
-          FROM complaints`
+          FROM complaints ${whereClause}`
         )
-        .get() as Record<string, number | null>;
+        .get(...params) as Record<string, number | null>;
 
-      const clustersCount = (db.prepare("SELECT COUNT(*) AS cnt FROM clusters").get() as { cnt: number }).cnt;
-      const rootCausesCount = (db.prepare("SELECT COUNT(*) AS cnt FROM root_causes").get() as { cnt: number }).cnt;
+      const clusterRowsFull = db
+        .prepare("SELECT id, complaint_count, related_departments FROM clusters")
+        .all() as Array<{ id: number; complaint_count: number; related_departments: string }>;
+
+      const filteredClusters =
+        deptParam && deptParam !== "All"
+          ? clusterRowsFull.filter((cl) =>
+              safeJsonParse<string[]>(cl.related_departments, []).includes(deptParam)
+            )
+          : clusterRowsFull;
+
+      const clustersCount = filteredClusters.length;
+      const crossDeptCorrelations = filteredClusters.filter(
+        (cl) => safeJsonParse<string[]>(cl.related_departments, []).length >= 2
+      ).length;
+
+      const rootCauseRowsAll = db
+        .prepare(
+          `SELECT id, cluster_id, hypothesis_title, confidence_score, departments_involved, verification_status, related_complaint_ids, created_at
+           FROM root_causes
+           ORDER BY confidence_score DESC`
+        )
+        .all() as Array<Record<string, unknown>>;
+
+      const rootCauseRows =
+        deptParam && deptParam !== "All"
+          ? rootCauseRowsAll.filter((rc) =>
+              safeJsonParse<string[]>(rc.departments_involved, []).includes(deptParam)
+            )
+          : rootCauseRowsAll;
+
+      const rootCausesCount = rootCauseRows.length;
       const openWorkOrders = (
-        db.prepare("SELECT COUNT(*) AS cnt FROM work_orders WHERE status != 'Completed'").get() as { cnt: number }
+        db
+          .prepare(
+            deptParam && deptParam !== "All"
+              ? "SELECT COUNT(*) AS cnt FROM work_orders WHERE status != 'Completed' AND LOWER(assigned_department) LIKE ?"
+              : "SELECT COUNT(*) AS cnt FROM work_orders WHERE status != 'Completed'"
+          )
+          .get(...(deptParam && deptParam !== "All" ? [`%${deptParam.toLowerCase()}%`] : [])) as { cnt: number }
       ).cnt;
 
       const deptRows = db
         .prepare(
           `SELECT department_name AS department, COUNT(*) AS count
-           FROM complaints
+           FROM complaints ${whereClause}
            GROUP BY department_name
            ORDER BY count DESC`
         )
-        .all() as Array<{ department: string; count: number }>;
+        .all(...params) as Array<{ department: string; count: number }>;
 
       const trendRows = db
         .prepare(
           `SELECT substr(reported_at, 1, 10) AS date,
                   COUNT(*) AS total,
+                  SUM(CASE WHEN status = 'Resolved' THEN 1 ELSE 0 END) AS resolved,
                   SUM(CASE WHEN is_recurring = 1 THEN 1 ELSE 0 END) AS recurring
-           FROM complaints
+           FROM complaints ${whereClause}
            GROUP BY substr(reported_at, 1, 10)
            ORDER BY date ASC`
         )
-        .all() as Array<{ date: string; total: number; recurring: number }>;
+        .all(...params) as Array<{ date: string; total: number; resolved: number; recurring: number }>;
+
+      const allComplaintRows = db
+        .prepare(
+          `SELECT ward, location_text, department_name, status, is_recurring FROM complaints ${whereClause}`
+        )
+        .all(...params) as Array<{
+          ward: string | null;
+          location_text: string | null;
+          department_name: string;
+          status: string;
+          is_recurring: number;
+        }>;
+
+      const wardMap = new Map<
+        string,
+        {
+          ward: string;
+          total: number;
+          recurring: number;
+          resolved: number;
+          pending: number;
+          escalated: number;
+          depts: Map<string, number>;
+        }
+      >();
+      for (const r of allComplaintRows) {
+        const wName = (r.ward || r.location_text || "Unassigned Area").trim();
+        let entry = wardMap.get(wName);
+        if (!entry) {
+          entry = {
+            ward: wName,
+            total: 0,
+            recurring: 0,
+            resolved: 0,
+            pending: 0,
+            escalated: 0,
+            depts: new Map(),
+          };
+          wardMap.set(wName, entry);
+        }
+        entry.total += 1;
+        if (r.is_recurring) entry.recurring += 1;
+        if (r.status === "Resolved") entry.resolved += 1;
+        else entry.pending += 1;
+        if (r.status === "Escalated") entry.escalated += 1;
+        entry.depts.set(r.department_name, (entry.depts.get(r.department_name) || 0) + 1);
+      }
+
+      const wardDistribution = Array.from(wardMap.values())
+        .sort((a, b) => b.total - a.total)
+        .slice(0, 10)
+        .map((w) => ({
+          ward: w.ward,
+          total: w.total,
+          recurring: w.recurring,
+          resolved: w.resolved,
+        }));
+
+      const highRiskAreas = Array.from(wardMap.values())
+        .map((w) => {
+          const t = w.total || 1;
+          const recShare = w.recurring / t;
+          const pendShare = w.pending / t;
+          let raw = Math.min(0.45, recShare * 0.45) + Math.min(0.3, pendShare * 0.3) + Math.min(0.25, w.escalated * 0.04);
+          if (w.recurring >= 10) raw += 0.1;
+          const riskScore = Math.round(Math.min(0.98, Math.max(0.1, raw)) * 100) / 100;
+          const riskLevel =
+            riskScore >= 0.65 || w.recurring >= 12
+              ? "High"
+              : riskScore >= 0.38 || w.recurring >= 4
+              ? "Medium"
+              : "Low";
+          const topDept =
+            Array.from(w.depts.entries()).sort((a, b) => b[1] - a[1])[0]?.[0] || "Municipal Operations";
+          return {
+            ward: w.ward,
+            total: w.total,
+            recurring: w.recurring,
+            escalated: w.escalated,
+            risk_level: riskLevel,
+            risk_score: riskScore,
+            primary_department: topDept,
+          };
+        })
+        .sort((a, b) => b.risk_score - a.risk_score || b.recurring - a.recurring);
+
+      const alertConditions = [...conditions, "status != 'Resolved'", "(priority IN ('Critical', 'High') OR status = 'Escalated')"];
+      const priorityAlerts = (
+        db
+          .prepare(
+            `SELECT * FROM complaints
+             WHERE ${alertConditions.join(" AND ")}
+             ORDER BY CASE priority WHEN 'Critical' THEN 0 WHEN 'High' THEN 1 ELSE 2 END, id DESC
+             LIMIT 6`
+          )
+          .all(...params) as Array<Record<string, unknown>>
+      ).map(formatComplaint);
 
       const recentRows = db
-        .prepare("SELECT * FROM complaints ORDER BY id DESC LIMIT 8")
-        .all() as Array<Record<string, unknown>>;
+        .prepare(`SELECT * FROM complaints ${whereClause} ORDER BY id DESC LIMIT 8`)
+        .all(...params) as Array<Record<string, unknown>>;
+
+      const recentWos = db
+        .prepare("SELECT work_order_code, title, assigned_department, status, updated_at, created_at FROM work_orders ORDER BY id DESC LIMIT 4")
+        .all() as Array<Record<string, string>>;
+      const recentRecs = db
+        .prepare("SELECT title, target_department, status, reviewed_at, created_at FROM recommendations ORDER BY id DESC LIMIT 3")
+        .all() as Array<Record<string, string | null>>;
+
+      const recentActivity: Array<{ type: string; title: string; detail: string; timestamp: string }> = [];
+      for (const wo of recentWos) {
+        recentActivity.push({
+          type: "work_order",
+          title: `${wo.work_order_code}: ${wo.title}`,
+          detail: `${wo.assigned_department} · ${wo.status}`,
+          timestamp: wo.updated_at || wo.created_at,
+        });
+      }
+      for (const rec of recentRecs) {
+        recentActivity.push({
+          type: "recommendation",
+          title: String(rec.title),
+          detail: `Recommendation ${rec.status} · ${rec.target_department}`,
+          timestamp: String(rec.reviewed_at || rec.created_at || ""),
+        });
+      }
+      for (const rc of rootCauseRows.slice(0, 2)) {
+        recentActivity.push({
+          type: "root_cause",
+          title: String(rc.hypothesis_title),
+          detail: `${Math.round(Number(rc.confidence_score) * 100)}% confidence hypothesis`,
+          timestamp: String(rc.created_at),
+        });
+      }
+      for (const c of recentRows.slice(0, 4)) {
+        recentActivity.push({
+          type: "complaint",
+          title: `[${c.external_id || c.id}] ${c.title}`,
+          detail: `${c.department_name} · ${c.status}`,
+          timestamp: String(c.updated_at || c.created_at),
+        });
+      }
+      recentActivity.sort((a, b) => (b.timestamp || "").localeCompare(a.timestamp || ""));
+
+      const latestAiInsights = rootCauseRows.slice(0, 4).map((rc) => ({
+        id: rc.id,
+        hypothesis_title: rc.hypothesis_title,
+        confidence_score: rc.confidence_score,
+        departments_involved: safeJsonParse<string[]>(rc.departments_involved, []),
+        verification_status: rc.verification_status,
+        related_count: safeJsonParse<number[]>(rc.related_complaint_ids, []).length,
+      }));
 
       const dataset = await inspectDatasetFiles();
 
+      const allRecRows = db
+        .prepare("SELECT id, root_cause_id, cluster_id, status FROM recommendations")
+        .all() as Array<{ id: number; root_cause_id: number | null; cluster_id: number | null; status: string }>;
+      const allWoRows = db
+        .prepare("SELECT id, root_cause_id, status FROM work_orders")
+        .all() as Array<{ id: number; root_cause_id: number | null; status: string }>;
+
+      const hotspotClusters = filteredClusters.filter((cl) => Number(cl.complaint_count || 0) >= 3);
+      const recByCluster = new Map<number, { status: string }>();
+      for (const r of allRecRows) {
+        if (r.cluster_id !== null && !recByCluster.has(Number(r.cluster_id))) {
+          recByCluster.set(Number(r.cluster_id), { status: r.status });
+        }
+      }
+      const rcByCluster = new Map<number, number>();
+      for (const rc of rootCauseRowsAll) {
+        if (rc.cluster_id !== null && !rcByCluster.has(Number(rc.cluster_id))) {
+          rcByCluster.set(Number(rc.cluster_id), Number(rc.id));
+        }
+      }
+      const woRcSet = new Set<number>(
+        allWoRows.filter((w) => w.root_cause_id !== null).map((w) => Number(w.root_cause_id))
+      );
+
+      let estimatedAvoided = 0;
+      for (const cl of filteredClusters) {
+        const clSize = Number(cl.complaint_count || 0);
+        const linkedRec = recByCluster.get(Number(cl.id));
+        const linkedRcId = rcByCluster.get(Number(cl.id));
+        const hasWo = linkedRcId !== undefined && woRcSet.has(linkedRcId);
+        if (hasWo || linkedRec?.status === "Approved") {
+          estimatedAvoided += Math.round(clSize * 0.72);
+        } else if (linkedRec?.status === "Proposed") {
+          estimatedAvoided += Math.round(clSize * 0.45);
+        }
+      }
+
+      const totalCount = counts.total_complaints || 0;
+      const recurringCount = counts.recurring_complaints || 0;
+      const repeatPct = totalCount > 0 ? Math.round((recurringCount / totalCount) * 1000) / 10 : 0;
+      estimatedAvoided = Math.min(recurringCount, estimatedAvoided);
+      const approvedActions = allRecRows.filter((r) => r.status === "Approved").length;
+      const completedWos = allWoRows.filter((w) => w.status === "Completed").length;
+      const highRiskCount = highRiskAreas.filter((a) => a.risk_level === "High").length;
+      const reductionPct = recurringCount > 0 ? Math.round((estimatedAvoided / recurringCount) * 100) : 0;
+
+      const preventionImpact = {
+        repeat_complaints: recurringCount,
+        recurring_hotspots: hotspotClusters.length,
+        high_risk_areas: highRiskCount,
+        preventive_actions_total: allRecRows.length,
+        approved_preventive_actions: approvedActions,
+        active_work_orders: openWorkOrders,
+        completed_work_orders: completedWos,
+        estimated_complaints_avoided: estimatedAvoided,
+        estimated_repeat_reduction_pct: reductionPct,
+        is_simulated_estimate: true,
+        methodology_note:
+          "Simulated estimate calculated dynamically from SQLite recurring cluster sizes (72% modeled recurrence interruption for approved/dispatched plans, 45% potential for proposed plans).",
+      };
+
       res.json({
-        total_complaints: counts.total_complaints || 0,
+        total_complaints: totalCount,
         pending_complaints: counts.pending_complaints || 0,
         resolved_complaints: counts.resolved_complaints || 0,
-        recurring_complaints: counts.recurring_complaints || 0,
+        recurring_complaints: recurringCount,
+        repeat_complaint_pct: repeatPct,
         ai_clusters: clustersCount,
+        cross_department_correlations: crossDeptCorrelations,
         root_cause_alerts: rootCausesCount,
         open_work_orders: openWorkOrders,
+        high_risk_count: highRiskCount,
+        departments_list: allDepartmentsList,
+        active_filters: {
+          days: daysParam,
+          department: deptParam,
+        },
+        prevention_impact: preventionImpact,
         department_wise: deptRows,
+        ward_distribution: wardDistribution,
+        high_risk_areas: highRiskAreas.slice(0, 6),
         complaint_trends: trendRows.slice(-30),
         recent_complaints: recentRows.map(formatComplaint),
+        priority_alerts: priorityAlerts,
+        recent_activity: recentActivity.slice(0, 8),
+        latest_ai_insights: latestAiInsights,
         dataset,
       });
     } catch (err) {
@@ -377,6 +762,7 @@ async function startServer() {
     try {
       const search = typeof req.query.search === "string" ? req.query.search.trim().toLowerCase() : "";
       const department = typeof req.query.department === "string" ? req.query.department.trim() : "";
+      const ward = typeof req.query.ward === "string" ? req.query.ward.trim().toLowerCase() : "";
       const status = typeof req.query.status === "string" ? req.query.status.trim() : "";
       const recurring = req.query.recurring === "true";
       const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 1000);
@@ -388,6 +774,11 @@ async function startServer() {
       if (department && department !== "All") {
         conditions.push("department_name = ?");
         params.push(department);
+      }
+      if (ward && ward !== "all") {
+        conditions.push("(LOWER(COALESCE(ward, '')) LIKE ? OR LOWER(COALESCE(location_text, '')) LIKE ?)");
+        const likeWard = `%${ward}%`;
+        params.push(likeWard, likeWard);
       }
       if (status && status !== "All") {
         conditions.push("status = ?");
@@ -438,26 +829,35 @@ async function startServer() {
       const description = typeof body.description === "string" ? body.description.trim() : "";
       const departmentName = typeof body.department_name === "string" ? body.department_name.trim() : "";
 
-      if (title.length < 3) {
-        res.status(400).json({ error: "Complaint title must be at least 3 characters." });
+      if (title.length < 3 || title.length > 300) {
+        res.status(400).json({ error: "Complaint title must be between 3 and 300 characters." });
         return;
       }
-      if (description.length < 5) {
-        res.status(400).json({ error: "Complaint description must be at least 5 characters." });
+      if (description.length < 5 || description.length > 5000) {
+        res.status(400).json({ error: "Complaint description must be between 5 and 5000 characters." });
         return;
       }
-      if (departmentName.length < 2) {
-        res.status(400).json({ error: "Department name is required." });
+      if (departmentName.length < 2 || departmentName.length > 160) {
+        res.status(400).json({ error: "Department name must be between 2 and 160 characters." });
+        return;
+      }
+
+      if (body.status !== undefined && body.status !== "" && (typeof body.status !== "string" || !VALID_COMPLAINT_STATUSES.has(body.status))) {
+        res.status(400).json({ error: "Invalid complaint status value." });
+        return;
+      }
+      if (body.priority !== undefined && body.priority !== "" && (typeof body.priority !== "string" || !VALID_PRIORITIES.has(body.priority))) {
+        res.status(400).json({ error: "Invalid priority value." });
         return;
       }
 
       const status =
         typeof body.status === "string" && VALID_COMPLAINT_STATUSES.has(body.status) ? body.status : "Pending";
       const priority = typeof body.priority === "string" && VALID_PRIORITIES.has(body.priority) ? body.priority : "Medium";
-      const category = typeof body.category === "string" ? body.category.trim() || null : null;
-      const locationText = typeof body.location_text === "string" ? body.location_text.trim() || null : null;
-      const ward = typeof body.ward === "string" ? body.ward.trim() || null : null;
-      const citizenName = typeof body.citizen_name === "string" ? body.citizen_name.trim() || null : null;
+      const category = typeof body.category === "string" ? body.category.trim().slice(0, 120) || null : null;
+      const locationText = typeof body.location_text === "string" ? body.location_text.trim().slice(0, 300) || null : null;
+      const ward = typeof body.ward === "string" ? body.ward.trim().slice(0, 120) || null : null;
+      const citizenName = typeof body.citizen_name === "string" ? body.citizen_name.trim().slice(0, 160) || null : null;
 
       let latitude: number | null = null;
       let longitude: number | null = null;
@@ -476,6 +876,10 @@ async function startServer() {
           return;
         }
         longitude = lngNum;
+      }
+      if ((latitude === null) !== (longitude === null)) {
+        res.status(400).json({ error: "Both latitude and longitude must be provided together." });
+        return;
       }
 
       const now = utcNowIso();
@@ -544,8 +948,8 @@ async function startServer() {
     }
   });
 
-  // 5. Get Single Complaint
-  app.get("/api/complaints/:id", (req, res) => {
+  // 5. Get Single Complaint (with live TF-IDF similar matches)
+  app.get("/api/complaints/:id", async (req, res) => {
     try {
       const id = Number(req.params.id);
       if (!Number.isInteger(id) || id <= 0) {
@@ -563,6 +967,18 @@ async function startServer() {
           .prepare("SELECT id, cluster_label, summary, primary_department, avg_similarity FROM clusters WHERE id = ?")
           .get(Number(row.cluster_id)) as Record<string, unknown> | undefined;
         out.cluster = cl || null;
+      }
+      try {
+        const similar = await runPythonJson([
+          path.resolve(BACKEND_DIR, "ai_engine.py"),
+          "--db",
+          DB_PATH,
+          "--similar",
+          String(id),
+        ]);
+        out.similar_complaints = similar;
+      } catch {
+        out.similar_complaints = [];
       }
       res.json(out);
     } catch (err) {
@@ -673,6 +1089,57 @@ async function startServer() {
     }
   });
 
+  // 7b. Upgraded AI Intelligence (Smart Detection, Cross-Dept Links, Risk Predictions, Causal Graphs)
+  app.get("/api/ai/intelligence", async (_req, res) => {
+    try {
+      const result = await runPythonJson([
+        path.resolve(BACKEND_DIR, "ai_engine.py"),
+        "--db",
+        DB_PATH,
+        "--intelligence",
+      ]);
+      res.json(result);
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: "Failed to compute AI intelligence insights." });
+    }
+  });
+
+  // 7c. Smart Demo Mode (Clearly Labeled Synthetic Scenario in SQLite)
+  app.post("/api/demo/launch", async (req, res) => {
+    try {
+      const scenarioRaw = typeof req.body?.scenario === "string" ? req.body.scenario.trim().toLowerCase() : "road_water";
+      const scenario = scenarioRaw === "drain_waste" ? "drain_waste" : "road_water";
+      const result = await runPythonJson([
+        path.resolve(BACKEND_DIR, "ai_engine.py"),
+        "--db",
+        DB_PATH,
+        "--demo-launch",
+        "--scenario",
+        scenario,
+      ]);
+      res.json(result);
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: "Failed to launch synthetic AI demo scenario." });
+    }
+  });
+
+  app.post("/api/demo/reset", async (_req, res) => {
+    try {
+      const result = await runPythonJson([
+        path.resolve(BACKEND_DIR, "ai_engine.py"),
+        "--db",
+        DB_PATH,
+        "--demo-reset",
+      ]);
+      res.json(result);
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: "Failed to clear synthetic demo scenario." });
+    }
+  });
+
   // 8. List Clusters
   app.get("/api/clusters", (_req, res) => {
     try {
@@ -752,11 +1219,97 @@ async function startServer() {
     }
   });
 
-  // 10. List Recommendations
+  // 9b. Human Verification Workflow for AI Root-Cause Hypotheses
+  app.patch("/api/root-causes/:id/verify", (req, res) => {
+    try {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: "Invalid root cause ID." });
+        return;
+      }
+      const existing = db.prepare("SELECT * FROM root_causes WHERE id = ?").get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: "Root-cause hypothesis not found." });
+        return;
+      }
+
+      const body = (req.body || {}) as { decision?: unknown; note?: unknown };
+      const decision = typeof body.decision === "string" ? body.decision.trim().toLowerCase() : "verify";
+      if (!["verify", "dispute", "reset"].includes(decision)) {
+        res.status(400).json({ error: "decision must be 'verify', 'dispute', or 'reset'." });
+        return;
+      }
+      const note = typeof body.note === "string" ? body.note.trim().slice(0, 200) : "";
+
+      let nextStatus = "Hypothesis — Requires Human Verification";
+      if (decision === "verify") {
+        nextStatus = note ? `Verified by Field Engineer — ${note}` : "Verified by Field Engineer";
+      } else if (decision === "dispute") {
+        nextStatus = note ? `Disputed — Requires Re-Evaluation (${note})` : "Disputed — Requires Re-Evaluation";
+      }
+
+      db.prepare("UPDATE root_causes SET verification_status = ? WHERE id = ?").run(nextStatus, id);
+      const updated = db.prepare("SELECT * FROM root_causes WHERE id = ?").get(id) as Record<string, unknown>;
+      res.json({
+        id: updated.id,
+        cluster_id: updated.cluster_id,
+        hypothesis_title: updated.hypothesis_title,
+        hypothesis_description: updated.hypothesis_description,
+        departments_involved: safeJsonParse<string[]>(updated.departments_involved, []),
+        supporting_evidence: safeJsonParse<string[]>(updated.supporting_evidence, []),
+        related_complaint_ids: safeJsonParse<number[]>(updated.related_complaint_ids, []),
+        confidence_score: updated.confidence_score,
+        recommended_investigation: updated.recommended_investigation,
+        verification_status: updated.verification_status,
+        created_at: updated.created_at,
+      });
+    } catch (err) {
+      console.error(err);
+      res.status(500).json({ error: "Failed to update hypothesis verification status." });
+    }
+  });
+
+  // 10. List Recommendations (with linked root cause & complaint evidence)
   app.get("/api/recommendations", (_req, res) => {
     try {
       const rows = db.prepare("SELECT * FROM recommendations ORDER BY id DESC").all() as Array<Record<string, unknown>>;
-      res.json(rows);
+      const rcRows = db
+        .prepare("SELECT id, hypothesis_title, confidence_score, related_complaint_ids FROM root_causes")
+        .all() as Array<Record<string, unknown>>;
+      const rcMap = new Map<number, Record<string, unknown>>();
+      for (const rc of rcRows) {
+        rcMap.set(Number(rc.id), rc);
+      }
+
+      const enriched = rows.map((rec) => {
+        const rc = rec.root_cause_id ? rcMap.get(Number(rec.root_cause_id)) : undefined;
+        let relatedComplaints: Array<Record<string, unknown>> = [];
+        if (rc) {
+          const relIds = safeJsonParse<number[]>(rc.related_complaint_ids, [])
+            .slice(0, 4)
+            .filter((n) => Number.isInteger(n));
+          if (relIds.length > 0) {
+            const placeholders = relIds.map(() => "?").join(",");
+            relatedComplaints = db
+              .prepare(`SELECT id, external_id, title, department_name, status FROM complaints WHERE id IN (${placeholders})`)
+              .all(...relIds) as Array<Record<string, unknown>>;
+          }
+        } else if (rec.cluster_id) {
+          relatedComplaints = db
+            .prepare("SELECT id, external_id, title, department_name, status FROM complaints WHERE cluster_id = ? LIMIT 4")
+            .all(Number(rec.cluster_id)) as Array<Record<string, unknown>>;
+        }
+        return {
+          ...rec,
+          root_cause_title: rc ? rc.hypothesis_title : null,
+          confidence_score: rc ? rc.confidence_score : null,
+          related_complaints: relatedComplaints,
+        };
+      });
+
+      res.json(enriched);
     } catch (err) {
       console.error(err);
       res.status(500).json({ error: "Failed to load recommendations." });
@@ -772,12 +1325,24 @@ async function startServer() {
       const targetDepartment = typeof body.target_department === "string" ? body.target_department.trim() : "";
       const priority = typeof body.priority === "string" && VALID_PRIORITIES.has(body.priority) ? body.priority : "High";
       const estimatedImpact = typeof body.estimated_impact === "string" ? body.estimated_impact.trim() : null;
-      const rootCauseId = typeof body.root_cause_id === "number" ? body.root_cause_id : null;
-      const clusterId = typeof body.cluster_id === "number" ? body.cluster_id : null;
+      const rootCauseId = body.root_cause_id === undefined || body.root_cause_id === null ? null : Number(body.root_cause_id);
+      const clusterId = body.cluster_id === undefined || body.cluster_id === null ? null : Number(body.cluster_id);
 
       if (title.length < 3 || actionPlan.length < 5 || targetDepartment.length < 2) {
         res.status(400).json({ error: "Title, action plan, and target department are required." });
         return;
+      }
+      if (rootCauseId !== null) {
+        if (!Number.isInteger(rootCauseId) || rootCauseId <= 0 || !db.prepare("SELECT 1 FROM root_causes WHERE id = ?").get(rootCauseId)) {
+          res.status(400).json({ error: "Referenced root_cause_id does not exist." });
+          return;
+        }
+      }
+      if (clusterId !== null) {
+        if (!Number.isInteger(clusterId) || clusterId <= 0 || !db.prepare("SELECT 1 FROM clusters WHERE id = ?").get(clusterId)) {
+          res.status(400).json({ error: "Referenced cluster_id does not exist." });
+          return;
+        }
       }
 
       const now = utcNowIso();
@@ -850,12 +1415,38 @@ async function startServer() {
       const priority = typeof body.priority === "string" && VALID_PRIORITIES.has(body.priority) ? body.priority : "High";
       const dueDate = typeof body.due_date === "string" ? body.due_date.trim() || null : null;
       const notes = typeof body.notes === "string" ? body.notes.trim() || null : null;
-      const recommendationId = typeof body.recommendation_id === "number" ? body.recommendation_id : null;
-      const rootCauseId = typeof body.root_cause_id === "number" ? body.root_cause_id : null;
+      const recommendationId =
+        body.recommendation_id === undefined || body.recommendation_id === null ? null : Number(body.recommendation_id);
+      const rootCauseId =
+        body.root_cause_id === undefined || body.root_cause_id === null ? null : Number(body.root_cause_id);
 
       if (title.length < 3 || description.length < 5 || assignedDepartment.length < 2) {
         res.status(400).json({ error: "Work order title, description, and assigned department are required." });
         return;
+      }
+      if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+        res.status(400).json({ error: "due_date must be formatted as YYYY-MM-DD." });
+        return;
+      }
+      if (recommendationId !== null) {
+        if (
+          !Number.isInteger(recommendationId) ||
+          recommendationId <= 0 ||
+          !db.prepare("SELECT 1 FROM recommendations WHERE id = ?").get(recommendationId)
+        ) {
+          res.status(400).json({ error: "Referenced recommendation_id does not exist." });
+          return;
+        }
+      }
+      if (rootCauseId !== null) {
+        if (
+          !Number.isInteger(rootCauseId) ||
+          rootCauseId <= 0 ||
+          !db.prepare("SELECT 1 FROM root_causes WHERE id = ?").get(rootCauseId)
+        ) {
+          res.status(400).json({ error: "Referenced root_cause_id does not exist." });
+          return;
+        }
       }
 
       const maxRow = db.prepare("SELECT COALESCE(MAX(id), 0) AS max_id FROM work_orders").get() as { max_id: number };
@@ -937,6 +1528,10 @@ async function startServer() {
       const notes = typeof body.notes === "string" ? body.notes.trim() || null : (existing.notes as string | null);
       const dueDate =
         typeof body.due_date === "string" ? body.due_date.trim() || null : (existing.due_date as string | null);
+      if (dueDate && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
+        res.status(400).json({ error: "due_date must be formatted as YYYY-MM-DD." });
+        return;
+      }
 
       const now = utcNowIso();
       db.prepare(

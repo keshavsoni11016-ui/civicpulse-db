@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Eye, Plus, Search, X } from 'lucide-react';
 import { api } from '../services/api';
 import type { Complaint } from '../types';
@@ -24,16 +25,18 @@ const STATUS_OPTIONS = ['Pending', 'In Progress', 'Resolved', 'Escalated'];
 const PRIORITY_OPTIONS = ['Low', 'Medium', 'High', 'Critical'];
 
 export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [complaints, setComplaints] = useState<Complaint[]>([]);
   const [total, setTotal] = useState(0);
   const [departments, setDepartments] = useState<string[]>(DEFAULT_DEPARTMENTS);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [search, setSearch] = useState('');
-  const [deptFilter, setDeptFilter] = useState('All');
-  const [statusFilter, setStatusFilter] = useState('All');
-  const [recurringOnly, setRecurringOnly] = useState(false);
+  const [search, setSearch] = useState(() => searchParams.get('search') || '');
+  const [deptFilter, setDeptFilter] = useState(() => searchParams.get('department') || 'All');
+  const [wardFilter, setWardFilter] = useState(() => searchParams.get('ward') || 'All');
+  const [statusFilter, setStatusFilter] = useState(() => searchParams.get('status') || 'All');
+  const [recurringOnly, setRecurringOnly] = useState(() => searchParams.get('recurring') === 'true');
   const [page, setPage] = useState(0);
   const PAGE_SIZE = 50;
 
@@ -62,6 +65,17 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const qDept = searchParams.get('department');
+    const qWard = searchParams.get('ward');
+    const qRec = searchParams.get('recurring');
+    const qSearch = searchParams.get('search');
+    if (qDept) setDeptFilter(qDept);
+    if (qWard) setWardFilter(qWard);
+    if (qRec === 'true') setRecurringOnly(true);
+    if (qSearch !== null) setSearch(qSearch);
+  }, [searchParams]);
+
   const loadComplaints = useCallback(async () => {
     setLoading(true);
     setError(null);
@@ -69,6 +83,7 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
       const res = await api.getComplaints({
         search: search || undefined,
         department: deptFilter,
+        ward: wardFilter !== 'All' ? wardFilter : undefined,
         status: statusFilter,
         recurring: recurringOnly || undefined,
         limit: PAGE_SIZE,
@@ -84,11 +99,11 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
     } finally {
       setLoading(false);
     }
-  }, [search, deptFilter, statusFilter, recurringOnly, page]);
+  }, [search, deptFilter, wardFilter, statusFilter, recurringOnly, page]);
 
   useEffect(() => {
     setPage(0);
-  }, [search, deptFilter, statusFilter, recurringOnly]);
+  }, [search, deptFilter, wardFilter, statusFilter, recurringOnly]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -130,6 +145,10 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
     }
     if (lngVal !== null && (!Number.isFinite(lngVal) || lngVal < -180 || lngVal > 180)) {
       setFormError('Longitude must be a valid number between -180 and 180.');
+      return;
+    }
+    if ((latVal === null) !== (lngVal === null)) {
+      setFormError('Please provide both latitude and longitude together, or leave both empty.');
       return;
     }
 
@@ -191,7 +210,7 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 animate-panel-enter">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-white">Complaints Registry</h1>
@@ -263,6 +282,22 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
             />
             Recurring only
           </label>
+
+          {wardFilter !== 'All' && (
+            <button
+              type="button"
+              onClick={() => {
+                setWardFilter('All');
+                const next = new URLSearchParams(searchParams);
+                next.delete('ward');
+                setSearchParams(next);
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/35 bg-blue-950/35 px-3 py-2 text-xs font-medium text-blue-200 hover:bg-blue-900/50"
+            >
+              <span>Ward: {wardFilter}</span>
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -581,6 +616,39 @@ export function ComplaintsPage({ onMutated }: ComplaintsPageProps) {
                     Assigned AI Cluster: {selected.cluster.cluster_label}
                   </div>
                   <p className="mt-1 text-xs text-slate-300">{selected.cluster.summary}</p>
+                </div>
+              )}
+
+              {selected.similar_complaints && selected.similar_complaints.length > 0 && (
+                <div className="rounded-lg border border-slate-800 bg-[#08101E] p-3.5 space-y-2.5">
+                  <div className="text-xs font-semibold text-slate-300">
+                    Smart Complaint Detection · Related Complaints ({selected.similar_complaints.length})
+                  </div>
+                  <div className="divide-y divide-slate-800/70">
+                    {selected.similar_complaints.map((sim) => (
+                      <div key={sim.id} className="py-2 flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => handleInspect(sim.id)}
+                            className="text-left text-xs font-medium text-blue-300 hover:text-blue-200 truncate block max-w-full"
+                          >
+                            <span className="font-mono-num text-slate-400 mr-1.5">
+                              {sim.external_id || `#${sim.id}`}
+                            </span>
+                            {sim.title}
+                          </button>
+                          <div className="text-[11px] text-slate-400 mt-0.5">
+                            {sim.department_name}
+                            {sim.match_reasons.length > 0 ? ` · ${sim.match_reasons.join(' · ')}` : ''}
+                          </div>
+                        </div>
+                        <span className="font-mono-num text-xs font-semibold text-emerald-300 shrink-0">
+                          {Math.round(sim.similarity_score * 100)}% match
+                        </span>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
 

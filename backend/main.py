@@ -24,7 +24,14 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 
 try:
-    from .ai_engine import evaluate_against_ground_truth, run_analysis
+    from .ai_engine import (
+        compute_ai_intelligence,
+        evaluate_against_ground_truth,
+        find_similar_complaints,
+        launch_demo_scenario,
+        reset_demo_scenario,
+        run_analysis,
+    )
     from .database import Base, DB_PATH, engine, get_db as _raw_get_db
     from .importer import (
         generate_sample_dataset,
@@ -38,13 +45,22 @@ try:
         ComplaintCreate,
         ComplaintUpdate,
         DatasetUpload,
+        DemoLaunchRequest,
         RecommendationCreate,
         RecommendationDecision,
+        RootCauseVerify,
         WorkOrderCreate,
         WorkOrderUpdate,
     )
 except ImportError:
-    from ai_engine import evaluate_against_ground_truth, run_analysis
+    from ai_engine import (
+        compute_ai_intelligence,
+        evaluate_against_ground_truth,
+        find_similar_complaints,
+        launch_demo_scenario,
+        reset_demo_scenario,
+        run_analysis,
+    )
     from database import Base, DB_PATH, engine, get_db as _raw_get_db
     from importer import (
         generate_sample_dataset,
@@ -58,8 +74,10 @@ except ImportError:
         ComplaintCreate,
         ComplaintUpdate,
         DatasetUpload,
+        DemoLaunchRequest,
         RecommendationCreate,
         RecommendationDecision,
+        RootCauseVerify,
         WorkOrderCreate,
         WorkOrderUpdate,
     )
@@ -77,6 +95,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    return response
 
 _init_lock = threading.Lock()
 _initialized = False
@@ -178,6 +204,8 @@ def dataset_seed_sample() -> Dict[str, Any]:
 @app.post("/api/dataset/upload")
 def dataset_upload(payload: DatasetUpload) -> Dict[str, Any]:
     ensure_initialized()
+    if payload.fileType not in ("complaints", "ground_truth"):
+        raise HTTPException(status_code=400, detail="fileType must be 'complaints' or 'ground_truth'.")
     target_name = "ground_truth.csv" if payload.fileType == "ground_truth" else "complaints.csv"
     target_path = get_writable_output_dir() / target_name
     target_path.write_text(payload.csvContent, encoding="utf-8")
@@ -188,15 +216,65 @@ def dataset_upload(payload: DatasetUpload) -> Dict[str, Any]:
 
 
 @app.get("/api/dashboard/summary")
-def dashboard_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
-    complaints = db.query(Complaint).order_by(Complaint.id.desc()).all()
+def dashboard_summary(
+    days: Optional[str] = "all",
+    department: Optional[str] = "All",
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    import datetime as dt
+
+    days_param = (days or "all").strip().lower()
+    dept_param = (department or "All").strip()
+
+    all_complaints = db.query(Complaint).order_by(Complaint.id.desc()).all()
+    all_depts_list = sorted({c.department_name for c in all_complaints if c.department_name})
+
+    complaints = all_complaints
+    if dept_param and dept_param != "All":
+        complaints = [c for c in complaints if c.department_name == dept_param]
+
+    if days_param in ("7", "14", "30") and all_complaints:
+        dates = [str(c.reported_at or c.created_at)[:10] for c in all_complaints if (c.reported_at or c.created_at)]
+        max_day = max(dates) if dates else dt.datetime.utcnow().strftime("%Y-%m-%d")
+        try:
+            anchor = dt.datetime.strptime(max_day, "%Y-%m-%d")
+        except ValueError:
+            anchor = dt.datetime.utcnow()
+        cutoff = (anchor - dt.timedelta(days=int(days_param))).strftime("%Y-%m-%d")
+        complaints = [c for c in complaints if str(c.reported_at or c.created_at)[:10] >= cutoff]
+
     total = len(complaints)
     pending = sum(1 for c in complaints if c.status in ("Pending", "In Progress", "Escalated"))
     resolved = sum(1 for c in complaints if c.status == "Resolved")
     recurring = sum(1 for c in complaints if c.is_recurring)
-    clusters_count = db.query(Cluster).count()
-    root_causes_count = db.query(RootCause).count()
-    open_work_orders = db.query(WorkOrder).filter(WorkOrder.status != "Completed").count()
+    repeat_pct = round((recurring / total) * 100, 1) if total > 0 else 0.0
+
+    all_clusters = db.query(Cluster).all()
+    filtered_clusters = (
+        [cl for cl in all_clusters if dept_param in json.loads(cl.related_departments or "[]")]
+        if (dept_param and dept_param != "All")
+        else all_clusters
+    )
+    clusters_count = len(filtered_clusters)
+    cross_dept_correlations = sum(
+        1 for cl in filtered_clusters if len(json.loads(cl.related_departments or "[]")) >= 2
+    )
+
+    all_root_causes = db.query(RootCause).order_by(RootCause.confidence_score.desc()).all()
+    root_causes = (
+        [rc for rc in all_root_causes if dept_param in json.loads(rc.departments_involved or "[]")]
+        if (dept_param and dept_param != "All")
+        else all_root_causes
+    )
+    root_causes_count = len(root_causes)
+    recommendations = db.query(Recommendation).order_by(Recommendation.id.desc()).limit(5).all()
+    work_orders = db.query(WorkOrder).order_by(WorkOrder.id.desc()).all()
+    open_work_orders = sum(
+        1
+        for w in work_orders
+        if w.status != "Completed"
+        and (not dept_param or dept_param == "All" or dept_param.lower() in (w.assigned_department or "").lower())
+    )
 
     dept_counter: Counter[str] = Counter(c.department_name for c in complaints)
     department_wise = [
@@ -204,30 +282,191 @@ def dashboard_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
         for dept, cnt in dept_counter.most_common()
     ]
 
-    trend_buckets: Dict[str, Dict[str, int]] = defaultdict(lambda: {"total": 0, "recurring": 0})
+    trend_buckets: Dict[str, Dict[str, int]] = defaultdict(lambda: {"total": 0, "resolved": 0, "recurring": 0})
+    ward_stats: Dict[str, Dict[str, Any]] = {}
     for c in complaints:
         day = (c.reported_at or c.created_at)[:10]
         trend_buckets[day]["total"] += 1
+        if c.status == "Resolved":
+            trend_buckets[day]["resolved"] += 1
         if c.is_recurring:
             trend_buckets[day]["recurring"] += 1
 
+        ward_name = (c.ward or c.location_text or "Unassigned Area").strip()
+        if ward_name not in ward_stats:
+            ward_stats[ward_name] = {
+                "ward": ward_name,
+                "total": 0,
+                "recurring": 0,
+                "resolved": 0,
+                "escalated": 0,
+                "pending": 0,
+                "depts": Counter(),
+            }
+        ws = ward_stats[ward_name]
+        ws["total"] += 1
+        if c.is_recurring:
+            ws["recurring"] += 1
+        if c.status == "Resolved":
+            ws["resolved"] += 1
+        else:
+            ws["pending"] += 1
+        if c.status == "Escalated":
+            ws["escalated"] += 1
+        ws["depts"][c.department_name] += 1
+
+    ward_distribution = [
+        {
+            "ward": v["ward"],
+            "total": v["total"],
+            "recurring": v["recurring"],
+            "resolved": v["resolved"],
+        }
+        for v in sorted(ward_stats.values(), key=lambda x: x["total"], reverse=True)[:10]
+    ]
+
+    high_risk_areas = []
+    for v in ward_stats.values():
+        t = v["total"] or 1
+        rec_share = v["recurring"] / t
+        pend_share = v["pending"] / t
+        raw = min(0.45, rec_share * 0.45) + min(0.30, pend_share * 0.30) + min(0.25, v["escalated"] * 0.04)
+        if v["recurring"] >= 10:
+            raw += 0.1
+        risk_score = round(min(0.98, max(0.1, raw)), 2)
+        level = "High" if (risk_score >= 0.65 or v["recurring"] >= 12) else ("Medium" if (risk_score >= 0.38 or v["recurring"] >= 4) else "Low")
+        high_risk_areas.append({
+            "ward": v["ward"],
+            "total": v["total"],
+            "recurring": v["recurring"],
+            "escalated": v["escalated"],
+            "risk_level": level,
+            "risk_score": risk_score,
+            "primary_department": v["depts"].most_common(1)[0][0] if v["depts"] else "Municipal Operations",
+        })
+    high_risk_areas.sort(key=lambda x: (x["risk_score"], x["recurring"]), reverse=True)
+
     complaint_trends = [
-        {"date": d, "total": v["total"], "recurring": v["recurring"]}
+        {"date": d, "total": v["total"], "resolved": v["resolved"], "recurring": v["recurring"]}
         for d, v in sorted(trend_buckets.items())[-30:]
     ]
 
+    priority_alerts = [
+        _complaint_to_dict(c)
+        for c in complaints
+        if c.status != "Resolved" and (c.priority in ("Critical", "High") or c.status == "Escalated")
+    ][:6]
+
+    latest_ai_insights = [
+        {
+            "id": rc.id,
+            "hypothesis_title": rc.hypothesis_title,
+            "confidence_score": rc.confidence_score,
+            "departments_involved": json.loads(rc.departments_involved or "[]"),
+            "verification_status": rc.verification_status,
+            "related_count": len(json.loads(rc.related_complaint_ids or "[]")),
+        }
+        for rc in root_causes[:4]
+    ]
+
+    recent_activity: List[Dict[str, Any]] = []
+    for wo in work_orders[:4]:
+        recent_activity.append({
+            "type": "work_order",
+            "title": f"{wo.work_order_code}: {wo.title}",
+            "detail": f"{wo.assigned_department} · {wo.status}",
+            "timestamp": wo.updated_at or wo.created_at,
+        })
+    for rec in recommendations[:3]:
+        recent_activity.append({
+            "type": "recommendation",
+            "title": rec.title,
+            "detail": f"Recommendation {rec.status} · {rec.target_department}",
+            "timestamp": rec.reviewed_at or rec.created_at,
+        })
+    for rc in root_causes[:2]:
+        recent_activity.append({
+            "type": "root_cause",
+            "title": rc.hypothesis_title,
+            "detail": f"{int(round(rc.confidence_score * 100))}% confidence hypothesis",
+            "timestamp": rc.created_at,
+        })
+    for c in complaints[:4]:
+        recent_activity.append({
+            "type": "complaint",
+            "title": f"[{c.external_id or c.id}] {c.title}",
+            "detail": f"{c.department_name} · {c.status}",
+            "timestamp": c.updated_at or c.created_at,
+        })
+    recent_activity.sort(key=lambda x: x["timestamp"] or "", reverse=True)
+
     recent = [_complaint_to_dict(c) for c in complaints[:8]]
+
+    all_recs = db.query(Recommendation).all()
+    hotspot_clusters = [cl for cl in filtered_clusters if (cl.complaint_count or 0) >= 3]
+    rec_by_cluster = {r.cluster_id: r for r in all_recs if r.cluster_id is not None}
+    wo_by_rc = {w.root_cause_id: w for w in work_orders if w.root_cause_id is not None}
+    rc_by_cluster = {rc.cluster_id: rc for rc in all_root_causes if rc.cluster_id is not None}
+
+    estimated_avoided = 0
+    for cl in filtered_clusters:
+        cl_size = int(cl.complaint_count or 0)
+        linked_rec = rec_by_cluster.get(cl.id)
+        linked_rc = rc_by_cluster.get(cl.id)
+        has_wo = bool(linked_rc and linked_rc.id in wo_by_rc)
+        if has_wo or (linked_rec and linked_rec.status == "Approved"):
+            estimated_avoided += int(round(cl_size * 0.72))
+        elif linked_rec and linked_rec.status == "Proposed":
+            estimated_avoided += int(round(cl_size * 0.45))
+
+    estimated_avoided = min(recurring, estimated_avoided)
+    approved_actions = sum(1 for r in all_recs if r.status == "Approved")
+    completed_wos = sum(1 for w in work_orders if w.status == "Completed")
+    reduction_pct = int(round((estimated_avoided / recurring) * 100)) if recurring > 0 else 0
+    high_risk_count = sum(1 for a in high_risk_areas if a["risk_level"] == "High")
+
+    prevention_impact = {
+        "repeat_complaints": recurring,
+        "recurring_hotspots": len(hotspot_clusters),
+        "high_risk_areas": high_risk_count,
+        "preventive_actions_total": len(all_recs),
+        "approved_preventive_actions": approved_actions,
+        "active_work_orders": open_work_orders,
+        "completed_work_orders": completed_wos,
+        "estimated_complaints_avoided": estimated_avoided,
+        "estimated_repeat_reduction_pct": reduction_pct,
+        "is_simulated_estimate": True,
+        "methodology_note": (
+            "Simulated estimate calculated dynamically from SQLite recurring cluster sizes "
+            "(72% modeled recurrence interruption for approved/dispatched plans, 45% potential for proposed plans)."
+        ),
+    }
+
     return {
         "total_complaints": total,
         "pending_complaints": pending,
         "resolved_complaints": resolved,
         "recurring_complaints": recurring,
+        "repeat_complaint_pct": repeat_pct,
         "ai_clusters": clusters_count,
+        "cross_department_correlations": cross_dept_correlations,
         "root_cause_alerts": root_causes_count,
         "open_work_orders": open_work_orders,
+        "high_risk_count": high_risk_count,
+        "departments_list": all_depts_list,
+        "active_filters": {
+            "days": days_param,
+            "department": dept_param,
+        },
+        "prevention_impact": prevention_impact,
         "department_wise": department_wise,
+        "ward_distribution": ward_distribution,
+        "high_risk_areas": high_risk_areas[:6],
         "complaint_trends": complaint_trends,
         "recent_complaints": recent,
+        "priority_alerts": priority_alerts,
+        "recent_activity": recent_activity[:8],
+        "latest_ai_insights": latest_ai_insights,
         "dataset": inspect_dataset_files(),
     }
 
@@ -236,6 +475,7 @@ def dashboard_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
 def list_complaints(
     search: Optional[str] = None,
     department: Optional[str] = None,
+    ward: Optional[str] = None,
     status: Optional[str] = None,
     recurring: Optional[bool] = None,
     limit: int = Query(default=200, le=1000),
@@ -251,6 +491,13 @@ def list_complaints(
         q = q.filter(Complaint.is_recurring == 1)
 
     rows = q.order_by(Complaint.id.desc()).all()
+    if ward and ward.strip().lower() != "all":
+        w = ward.strip().lower()
+        rows = [
+            r
+            for r in rows
+            if w in (r.ward or "").lower() or w in (r.location_text or "").lower()
+        ]
     if search:
         s = search.strip().lower()
         rows = [
@@ -327,10 +574,13 @@ def get_complaint(complaint_id: int, db: Session = Depends(get_db)) -> Dict[str,
                 "id": cluster.id,
                 "cluster_label": cluster.cluster_label,
                 "summary": cluster.summary,
+                "primary_department": cluster.primary_department,
+                "avg_similarity": cluster.avg_similarity,
             }
             if cluster
             else None
         )
+    data["similar_complaints"] = find_similar_complaints(str(DB_PATH), complaint_id, top_k=5)
     return data
 
 
@@ -345,7 +595,16 @@ def update_complaint(complaint_id: int, payload: ComplaintUpdate, db: Session = 
     if payload.priority is not None:
         item.priority = payload.priority
     if payload.department_name is not None:
-        item.department_name = payload.department_name
+        clean_dept = payload.department_name.strip()
+        if clean_dept != item.department_name:
+            dept = db.query(Department).filter(Department.name == clean_dept).first()
+            if not dept:
+                code = "".join(w[0].upper() for w in clean_dept.split() if w)[:4] or "DEPT"
+                dept = Department(name=clean_dept, code=code, created_at=utc_now_iso())
+                db.add(dept)
+                db.flush()
+            item.department_id = dept.id
+            item.department_name = dept.name
     if payload.location_text is not None:
         item.location_text = payload.location_text
     if payload.ward is not None:
@@ -363,6 +622,25 @@ def update_complaint(complaint_id: int, payload: ComplaintUpdate, db: Session = 
 def trigger_analysis() -> Dict[str, Any]:
     ensure_initialized()
     return run_analysis(str(DB_PATH))
+
+
+@app.get("/api/ai/intelligence")
+def get_ai_intelligence() -> Dict[str, Any]:
+    ensure_initialized()
+    return compute_ai_intelligence(str(DB_PATH))
+
+
+@app.post("/api/demo/launch")
+def launch_demo(payload: Optional[DemoLaunchRequest] = None) -> Dict[str, Any]:
+    ensure_initialized()
+    scenario = payload.scenario if payload else "road_water"
+    return launch_demo_scenario(str(DB_PATH), scenario=scenario)
+
+
+@app.post("/api/demo/reset")
+def reset_demo() -> Dict[str, Any]:
+    ensure_initialized()
+    return reset_demo_scenario(str(DB_PATH))
 
 
 @app.get("/api/clusters")
@@ -414,11 +692,72 @@ def list_root_causes(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
     return out
 
 
+@app.patch("/api/root-causes/{rc_id}/verify")
+def verify_root_cause(
+    rc_id: int,
+    payload: RootCauseVerify,
+    db: Session = Depends(get_db),
+) -> Dict[str, Any]:
+    rc = db.query(RootCause).filter(RootCause.id == rc_id).first()
+    if not rc:
+        raise HTTPException(status_code=404, detail="Root-cause hypothesis not found")
+    note = payload.note.strip() if payload.note else ""
+    if payload.decision == "verify":
+        rc.verification_status = f"Verified by Field Engineer — {note}" if note else "Verified by Field Engineer"
+    elif payload.decision == "dispute":
+        rc.verification_status = f"Disputed — Requires Re-Evaluation ({note})" if note else "Disputed — Requires Re-Evaluation"
+    else:
+        rc.verification_status = "Hypothesis — Requires Human Verification"
+    db.commit()
+    db.refresh(rc)
+    return {
+        "id": rc.id,
+        "cluster_id": rc.cluster_id,
+        "hypothesis_title": rc.hypothesis_title,
+        "hypothesis_description": rc.hypothesis_description,
+        "departments_involved": json.loads(rc.departments_involved or "[]"),
+        "supporting_evidence": json.loads(rc.supporting_evidence or "[]"),
+        "related_complaint_ids": json.loads(rc.related_complaint_ids or "[]"),
+        "confidence_score": rc.confidence_score,
+        "recommended_investigation": rc.recommended_investigation,
+        "verification_status": rc.verification_status,
+        "created_at": rc.created_at,
+    }
+
+
 @app.get("/api/recommendations")
 def list_recommendations(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
     recs = db.query(Recommendation).order_by(Recommendation.id.desc()).all()
-    return [
-        {
+    rc_map = {rc.id: rc for rc in db.query(RootCause).all()}
+    out: List[Dict[str, Any]] = []
+    for r in recs:
+        rc = rc_map.get(r.root_cause_id) if r.root_cause_id else None
+        linked_complaints: List[Dict[str, Any]] = []
+        if rc and rc.related_complaint_ids:
+            rel_ids = json.loads(rc.related_complaint_ids or "[]")[:4]
+            if rel_ids:
+                linked_complaints = [
+                    {
+                        "id": c.id,
+                        "external_id": c.external_id,
+                        "title": c.title,
+                        "department_name": c.department_name,
+                        "status": c.status,
+                    }
+                    for c in db.query(Complaint).filter(Complaint.id.in_(rel_ids)).all()
+                ]
+        elif r.cluster_id:
+            linked_complaints = [
+                {
+                    "id": c.id,
+                    "external_id": c.external_id,
+                    "title": c.title,
+                    "department_name": c.department_name,
+                    "status": c.status,
+                }
+                for c in db.query(Complaint).filter(Complaint.cluster_id == r.cluster_id).limit(4).all()
+            ]
+        out.append({
             "id": r.id,
             "root_cause_id": r.root_cause_id,
             "cluster_id": r.cluster_id,
@@ -430,13 +769,22 @@ def list_recommendations(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
             "status": r.status,
             "reviewed_at": r.reviewed_at,
             "created_at": r.created_at,
-        }
-        for r in recs
-    ]
+            "root_cause_title": rc.hypothesis_title if rc else None,
+            "confidence_score": rc.confidence_score if rc else None,
+            "related_complaints": linked_complaints,
+        })
+    return out
 
 
 @app.post("/api/recommendations", status_code=201)
 def create_recommendation(payload: RecommendationCreate, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    if payload.root_cause_id is not None:
+        if not db.query(RootCause).filter(RootCause.id == payload.root_cause_id).first():
+            raise HTTPException(status_code=400, detail="Referenced root_cause_id does not exist.")
+    if payload.cluster_id is not None:
+        if not db.query(Cluster).filter(Cluster.id == payload.cluster_id).first():
+            raise HTTPException(status_code=400, detail="Referenced cluster_id does not exist.")
+
     now = utc_now_iso()
     rec = Recommendation(
         root_cause_id=payload.root_cause_id,
@@ -483,8 +831,16 @@ def approve_or_reject_recommendation(
     db.refresh(rec)
     return {
         "id": rec.id,
+        "root_cause_id": rec.root_cause_id,
+        "cluster_id": rec.cluster_id,
+        "title": rec.title,
+        "action_plan": rec.action_plan,
+        "target_department": rec.target_department,
+        "priority": rec.priority,
+        "estimated_impact": rec.estimated_impact,
         "status": rec.status,
         "reviewed_at": rec.reviewed_at,
+        "created_at": rec.created_at,
     }
 
 
@@ -513,6 +869,13 @@ def list_work_orders(db: Session = Depends(get_db)) -> List[Dict[str, Any]]:
 
 @app.post("/api/work-orders", status_code=201)
 def create_work_order(payload: WorkOrderCreate, db: Session = Depends(get_db)) -> Dict[str, Any]:
+    if payload.recommendation_id is not None:
+        if not db.query(Recommendation).filter(Recommendation.id == payload.recommendation_id).first():
+            raise HTTPException(status_code=400, detail="Referenced recommendation_id does not exist.")
+    if payload.root_cause_id is not None:
+        if not db.query(RootCause).filter(RootCause.id == payload.root_cause_id).first():
+            raise HTTPException(status_code=400, detail="Referenced root_cause_id does not exist.")
+
     now = utc_now_iso()
     num = (db.query(WorkOrder).count() or 0) + 1
     code = f"WO-{num:04d}"
@@ -577,11 +940,16 @@ def update_work_order(wo_id: int, payload: WorkOrderUpdate, db: Session = Depend
     return {
         "id": wo.id,
         "work_order_code": wo.work_order_code,
-        "status": wo.status,
+        "recommendation_id": wo.recommendation_id,
+        "root_cause_id": wo.root_cause_id,
+        "title": wo.title,
+        "description": wo.description,
         "assigned_department": wo.assigned_department,
         "priority": wo.priority,
-        "notes": wo.notes,
+        "status": wo.status,
         "due_date": wo.due_date,
+        "notes": wo.notes,
+        "created_at": wo.created_at,
         "updated_at": wo.updated_at,
     }
 
@@ -638,6 +1006,17 @@ def reports_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
     }
 
 
+def _safe_csv_cell(val: Any) -> Any:
+    if val is None:
+        return ""
+    if isinstance(val, (int, float, bool)):
+        return val
+    s = str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{s}"
+    return s
+
+
 @app.get("/api/reports/export")
 def export_complaints_csv(db: Session = Depends(get_db)):
     complaints = db.query(Complaint).order_by(Complaint.id.asc()).all()
@@ -664,19 +1043,19 @@ def export_complaints_csv(db: Session = Depends(get_db)):
     for c in complaints:
         writer.writerow([
             c.id,
-            c.external_id,
-            c.title,
-            c.description,
-            c.department_name,
-            c.category or "",
-            c.status,
-            c.priority,
-            c.location_text or "",
-            c.ward or "",
+            _safe_csv_cell(c.external_id),
+            _safe_csv_cell(c.title),
+            _safe_csv_cell(c.description),
+            _safe_csv_cell(c.department_name),
+            _safe_csv_cell(c.category or ""),
+            _safe_csv_cell(c.status),
+            _safe_csv_cell(c.priority),
+            _safe_csv_cell(c.location_text or ""),
+            _safe_csv_cell(c.ward or ""),
             c.latitude if c.latitude is not None else "",
             c.longitude if c.longitude is not None else "",
-            c.citizen_name or "",
-            c.reported_at,
+            _safe_csv_cell(c.citizen_name or ""),
+            _safe_csv_cell(c.reported_at),
             c.is_recurring,
             c.cluster_id if c.cluster_id is not None else "",
         ])

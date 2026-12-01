@@ -10,9 +10,13 @@ import {
   MapPin,
   Menu,
   MessageSquareWarning,
+  PlayCircle,
+  Presentation,
   X,
 } from 'lucide-react';
 import { api } from '../services/api';
+import type { DemoScenarioResult } from '../types';
+import { DemoWalkthroughModal, type DemoModalTab } from './DemoWalkthroughModal';
 
 interface LayoutProps {
   children: React.ReactNode;
@@ -23,25 +27,28 @@ const NAV_ITEMS = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
   { to: '/complaints', label: 'Complaints', icon: MessageSquareWarning },
   { to: '/ai-analysis', label: 'AI Analysis', icon: BrainCircuit },
-  { to: '/root-causes', label: 'Root Cause Explorer', icon: GitBranch },
+  { to: '/root-causes', label: 'Root Cause Center', icon: GitBranch },
   { to: '/hotspot-map', label: 'Hotspot Map', icon: MapPin },
   { to: '/preventive-actions', label: 'Preventive Actions', icon: ClipboardCheck },
   { to: '/reports', label: 'Reports', icon: FileBarChart2 },
 ];
 
 const PAGE_TITLES: Record<string, string> = {
-  '/': 'Operations Dashboard',
+  '/': 'Operations & Impact Dashboard',
   '/complaints': 'Grievance Registry',
-  '/ai-analysis': 'AI Clustering & Similarity',
-  '/root-causes': 'Root Cause Explorer',
+  '/ai-analysis': 'AI Intelligence & Clustering',
+  '/root-causes': 'Root Cause Intelligence Center',
   '/hotspot-map': 'Geospatial Hotspot Map',
-  '/preventive-actions': 'Preventive Actions & Work Orders',
+  '/preventive-actions': 'Prevention Action Center',
   '/reports': 'Analytics & CSV Reports',
 };
 
 export function Layout({ children, onAnalysisComplete }: LayoutProps) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [runningAi, setRunningAi] = useState(false);
+  const [launchingDemo, setLaunchingDemo] = useState(false);
+  const [demoResult, setDemoResult] = useState<DemoScenarioResult | null>(null);
+  const [demoTab, setDemoTab] = useState<DemoModalTab>('investigation');
   const [aiError, setAiError] = useState<string | null>(null);
   const location = useLocation();
   const navigate = useNavigate();
@@ -61,6 +68,24 @@ export function Layout({ children, onAnalysisComplete }: LayoutProps) {
       setAiError(err instanceof Error ? err.message : 'Analysis failed');
     } finally {
       setRunningAi(false);
+    }
+  }
+
+  async function handleLaunchScenario(
+    targetTab: DemoModalTab,
+    scenario: 'road_water' | 'drain_waste' = 'road_water'
+  ) {
+    setLaunchingDemo(true);
+    setAiError(null);
+    setDemoTab(targetTab);
+    try {
+      const res = await api.launchDemo(scenario);
+      setDemoResult(res);
+      if (onAnalysisComplete) onAnalysisComplete();
+    } catch (err) {
+      setAiError(err instanceof Error ? err.message : 'Failed to start AI investigation demo');
+    } finally {
+      setLaunchingDemo(false);
     }
   }
 
@@ -125,9 +150,32 @@ export function Layout({ children, onAnalysisComplete }: LayoutProps) {
           })}
         </nav>
 
-        <div className="border-t border-slate-800/80 px-5 py-4">
-          <p className="text-xs font-medium text-slate-300">CivicPulse AI</p>
-          <p className="mt-0.5 text-[11px] text-slate-400 leading-relaxed">
+        <div className="border-t border-slate-800/80 px-4 py-4 space-y-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              setSidebarOpen(false);
+              handleLaunchScenario('investigation', 'road_water');
+            }}
+            disabled={launchingDemo}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-blue-500/35 bg-blue-600/15 px-3 py-2 text-xs font-semibold text-blue-300 hover:bg-blue-600/25 transition-colors disabled:opacity-50"
+          >
+            <PlayCircle className="h-4 w-4 shrink-0" />
+            {launchingDemo ? 'Starting Investigation...' : 'Start AI Investigation'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setSidebarOpen(false);
+              handleLaunchScenario('walkthrough', 'road_water');
+            }}
+            disabled={launchingDemo}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-lg border border-amber-500/30 bg-amber-950/25 px-3 py-2 text-xs font-semibold text-amber-200 hover:bg-amber-950/40 transition-colors disabled:opacity-50"
+          >
+            <Presentation className="h-4 w-4 shrink-0 text-amber-300" />
+            Hackathon Demo Mode
+          </button>
+          <p className="text-[11px] text-slate-400 leading-relaxed px-1 pt-0.5">
             From Complaints to Preventive Intelligence.
           </p>
         </div>
@@ -135,7 +183,7 @@ export function Layout({ children, onAnalysisComplete }: LayoutProps) {
 
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
-        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-slate-800/80 bg-[#08101E]/95 backdrop-blur-sm px-4 py-3.5 sm:px-6 lg:px-8">
+        <header className="sticky top-0 z-20 flex items-center justify-between gap-3 border-b border-slate-800/80 bg-[#08101E]/95 backdrop-blur-sm px-4 py-3.5 sm:px-6 lg:px-8">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -147,23 +195,32 @@ export function Layout({ children, onAnalysisComplete }: LayoutProps) {
             </button>
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs text-slate-400">
-                <span>CivicPulse AI</span>
+                <span className="whitespace-nowrap">CivicPulse AI</span>
                 <span aria-hidden="true">/</span>
                 <span className="text-slate-200 font-medium truncate">{currentTitle}</span>
               </div>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
-            {aiError && <span className="hidden md:inline text-xs text-red-400">{aiError}</span>}
+          <div className="flex items-center gap-2.5 shrink-0">
+            {aiError && <span className="hidden xl:inline text-xs text-rose-400">{aiError}</span>}
+            <button
+              type="button"
+              onClick={() => handleLaunchScenario('investigation', 'road_water')}
+              disabled={launchingDemo}
+              className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-blue-500/40 bg-blue-950/40 px-3.5 py-2 text-xs sm:text-sm font-medium text-blue-200 transition-colors hover:bg-blue-900/50 disabled:opacity-50 whitespace-nowrap shrink-0"
+            >
+              <PlayCircle className="h-4 w-4 text-blue-400" />
+              {launchingDemo ? 'Starting...' : 'Start AI Investigation'}
+            </button>
             <button
               type="button"
               onClick={handleQuickAnalyze}
               disabled={runningAi}
-              className="inline-flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-xs sm:text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs sm:text-sm font-medium text-white transition-colors hover:bg-blue-500 disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <BrainCircuit className="h-4 w-4" />
-              {runningAi ? 'Running Analysis...' : 'Analyze Complaints'}
+              {runningAi ? 'Analyzing...' : 'Analyze Complaints'}
             </button>
           </div>
         </header>
@@ -172,6 +229,22 @@ export function Layout({ children, onAnalysisComplete }: LayoutProps) {
           {children}
         </main>
       </div>
+
+      {demoResult && (
+        <DemoWalkthroughModal
+          demoData={demoResult}
+          initialTab={demoTab}
+          switchingScenario={launchingDemo}
+          onSwitchScenario={(sc) => handleLaunchScenario(demoTab, sc)}
+          onClose={() => setDemoResult(null)}
+          onMutated={() => {
+            if (onAnalysisComplete) onAnalysisComplete();
+          }}
+          onCleared={() => {
+            if (onAnalysisComplete) onAnalysisComplete();
+          }}
+        />
+      )}
     </div>
   );
 }
