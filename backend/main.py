@@ -8,9 +8,15 @@ from __future__ import annotations
 import csv
 import io
 import json
+import sys
+import threading
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+BACKEND_DIR = Path(__file__).resolve().parent
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
 
 from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -19,13 +25,13 @@ from sqlalchemy.orm import Session
 
 try:
     from .ai_engine import evaluate_against_ground_truth, run_analysis
-    from .database import Base, DB_PATH, engine, get_db
+    from .database import Base, DB_PATH, engine, get_db as _raw_get_db
     from .importer import (
-        COMPLAINTS_CSV,
-        GROUND_TRUTH_CSV,
         generate_sample_dataset,
+        get_writable_output_dir,
         import_complaints_csv,
         inspect_dataset_files,
+        resolve_existing_csv,
     )
     from .models import Cluster, Complaint, Department, Recommendation, RootCause, WorkOrder, utc_now_iso
     from .schemas import (
@@ -39,13 +45,13 @@ try:
     )
 except ImportError:
     from ai_engine import evaluate_against_ground_truth, run_analysis
-    from database import Base, DB_PATH, engine, get_db
+    from database import Base, DB_PATH, engine, get_db as _raw_get_db
     from importer import (
-        COMPLAINTS_CSV,
-        GROUND_TRUTH_CSV,
         generate_sample_dataset,
+        get_writable_output_dir,
         import_complaints_csv,
         inspect_dataset_files,
+        resolve_existing_csv,
     )
     from models import Cluster, Complaint, Department, Recommendation, RootCause, WorkOrder, utc_now_iso
     from schemas import (
@@ -67,17 +73,48 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
+_init_lock = threading.Lock()
+_initialized = False
+
+
+def ensure_initialized() -> None:
+    global _initialized
+    if _initialized:
+        return
+    with _init_lock:
+        if _initialized:
+            return
+        Base.metadata.create_all(bind=engine)
+        csv_path = resolve_existing_csv("complaints.csv")
+        if csv_path.exists():
+            import_complaints_csv(str(DB_PATH), csv_path)
+        _initialized = True
+
+
+def get_db():
+    ensure_initialized()
+    yield from _raw_get_db()
+
 
 @app.on_event("startup")
 def on_startup() -> None:
-    Base.metadata.create_all(bind=engine)
-    if COMPLAINTS_CSV.exists():
-        import_complaints_csv(str(DB_PATH), COMPLAINTS_CSV)
+    ensure_initialized()
+
+
+@app.get("/")
+def root() -> Dict[str, Any]:
+    ensure_initialized()
+    return {
+        "service": "CivicPulse AI – Nivaran Intelligence API",
+        "status": "ok",
+        "health": "/api/health",
+        "docs": "/docs",
+    }
 
 
 def _complaint_to_dict(c: Complaint) -> Dict[str, Any]:
@@ -124,7 +161,9 @@ def dataset_status(db: Session = Depends(get_db)) -> Dict[str, Any]:
 
 @app.post("/api/dataset/import")
 def dataset_import() -> Dict[str, Any]:
-    res = import_complaints_csv(str(DB_PATH), COMPLAINTS_CSV)
+    ensure_initialized()
+    csv_path = resolve_existing_csv("complaints.csv")
+    res = import_complaints_csv(str(DB_PATH), csv_path)
     if res.get("status") == "missing_file":
         raise HTTPException(status_code=404, detail=res["error"])
     return res
@@ -132,14 +171,15 @@ def dataset_import() -> Dict[str, Any]:
 
 @app.post("/api/dataset/seed-sample")
 def dataset_seed_sample() -> Dict[str, Any]:
+    ensure_initialized()
     return generate_sample_dataset(str(DB_PATH), total=500)
 
 
 @app.post("/api/dataset/upload")
 def dataset_upload(payload: DatasetUpload) -> Dict[str, Any]:
+    ensure_initialized()
     target_name = "ground_truth.csv" if payload.fileType == "ground_truth" else "complaints.csv"
-    target_path = COMPLAINTS_CSV.parent / target_name
-    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path = get_writable_output_dir() / target_name
     target_path.write_text(payload.csvContent, encoding="utf-8")
     if target_name == "complaints.csv":
         res = import_complaints_csv(str(DB_PATH), target_path)
@@ -321,6 +361,7 @@ def update_complaint(complaint_id: int, payload: ComplaintUpdate, db: Session = 
 
 @app.post("/api/analysis/run")
 def trigger_analysis() -> Dict[str, Any]:
+    ensure_initialized()
     return run_analysis(str(DB_PATH))
 
 
@@ -563,7 +604,8 @@ def reports_summary(db: Session = Depends(get_db)) -> Dict[str, Any]:
 
     clusters = db.query(Cluster).order_by(Cluster.complaint_count.desc()).all()
     root_causes = db.query(RootCause).order_by(RootCause.confidence_score.desc()).all()
-    evaluation = evaluate_against_ground_truth(str(DB_PATH), str(GROUND_TRUTH_CSV))
+    gt_path = resolve_existing_csv("ground_truth.csv")
+    evaluation = evaluate_against_ground_truth(str(DB_PATH), str(gt_path))
 
     return {
         "department_stats": [

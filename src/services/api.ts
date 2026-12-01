@@ -10,8 +10,13 @@ import type {
   WorkOrderItem,
 } from '../types';
 
+const API_BASE = ((import.meta as unknown as { env?: Record<string, string> }).env?.VITE_API_BASE_URL || '').replace(
+  /\/$/,
+  ''
+);
+
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(`${API_BASE}${url}`, {
     headers: {
       'Content-Type': 'application/json',
       ...(options?.headers || {}),
@@ -178,5 +183,5 @@ export const api = {
 
   getReportsSummary: () => request<ReportsSummary>('/api/reports/summary'),
 
-  getExportUrl: () => '/api/reports/export',
+  getExportUrl: () => `${API_BASE}/api/reports/export`,
 };

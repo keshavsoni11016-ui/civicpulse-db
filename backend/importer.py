@@ -18,9 +18,25 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+BACKEND_DIR = Path(__file__).resolve().parent
+IS_SERVERLESS = bool(os.environ.get("VERCEL") or os.environ.get("AWS_LAMBDA_FUNCTION_NAME"))
 OUTPUT_DIR = ROOT_DIR / "output"
+WRITABLE_OUTPUT_DIR = Path("/tmp/output") if (IS_SERVERLESS or not os.access(ROOT_DIR, os.W_OK)) else OUTPUT_DIR
 COMPLAINTS_CSV = OUTPUT_DIR / "complaints.csv"
 GROUND_TRUTH_CSV = OUTPUT_DIR / "ground_truth.csv"
+
+
+def get_writable_output_dir() -> Path:
+    WRITABLE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    return WRITABLE_OUTPUT_DIR
+
+
+def resolve_existing_csv(filename: str) -> Path:
+    for candidate_dir in (WRITABLE_OUTPUT_DIR, OUTPUT_DIR, BACKEND_DIR / "output"):
+        candidate = candidate_dir / filename
+        if candidate.exists():
+            return candidate
+    return WRITABLE_OUTPUT_DIR / filename
 
 
 def _pick_col(headers: List[str], candidates: Tuple[str, ...]) -> Optional[str]:
@@ -74,13 +90,15 @@ def _dept_code(dept_name: str) -> str:
 
 
 def inspect_dataset_files() -> Dict[str, Any]:
-    complaints_exists = COMPLAINTS_CSV.exists()
-    gt_exists = GROUND_TRUTH_CSV.exists()
+    complaints_file = resolve_existing_csv("complaints.csv")
+    gt_file = resolve_existing_csv("ground_truth.csv")
+    complaints_exists = complaints_file.exists()
+    gt_exists = gt_file.exists()
     headers: List[str] = []
     csv_rows = 0
 
     if complaints_exists:
-        with open(COMPLAINTS_CSV, "r", encoding="utf-8-sig") as f:
+        with open(complaints_file, "r", encoding="utf-8-sig") as f:
             reader = csv.reader(f)
             headers = next(reader, [])
             csv_rows = sum(1 for _ in reader)
@@ -88,8 +106,8 @@ def inspect_dataset_files() -> Dict[str, Any]:
     return {
         "complaints_csv_exists": complaints_exists,
         "ground_truth_csv_exists": gt_exists,
-        "complaints_csv_path": str(COMPLAINTS_CSV),
-        "ground_truth_csv_path": str(GROUND_TRUTH_CSV),
+        "complaints_csv_path": str(complaints_file),
+        "ground_truth_csv_path": str(gt_file),
         "csv_columns": headers,
         "csv_row_count": csv_rows,
         "missing_files": [
@@ -104,7 +122,7 @@ def inspect_dataset_files() -> Dict[str, Any]:
 
 
 def import_complaints_csv(db_path: str, csv_path: Optional[Path] = None) -> Dict[str, Any]:
-    target = csv_path or COMPLAINTS_CSV
+    target = csv_path or resolve_existing_csv("complaints.csv")
     if not target.exists():
         return {
             "status": "missing_file",
@@ -241,9 +259,12 @@ def import_complaints_csv(db_path: str, csv_path: Optional[Path] = None) -> Dict
 def generate_sample_dataset(db_path: str, total: int = 500) -> Dict[str, Any]:
     """
     Creates a realistic 500-complaint municipal dataset at output/complaints.csv
-    and output/ground_truth.csv, then imports it into SQLite.
+    and output/ground_truth.csv (or /tmp/output on read-only serverless filesystems),
+    then imports it into SQLite.
     """
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = get_writable_output_dir()
+    complaints_target = out_dir / "complaints.csv"
+    gt_target = out_dir / "ground_truth.csv"
     rng = random.Random(42)
 
     scenarios = [
@@ -390,18 +411,18 @@ def generate_sample_dataset(db_path: str, total: int = 500) -> Dict[str, Any]:
         })
         idx += 1
 
-    with open(COMPLAINTS_CSV, "w", newline="", encoding="utf-8") as f:
+    with open(complaints_target, "w", newline="", encoding="utf-8") as f:
         fieldnames = list(complaint_rows[0].keys())
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(complaint_rows)
 
-    with open(GROUND_TRUTH_CSV, "w", newline="", encoding="utf-8") as f:
+    with open(gt_target, "w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=["complaint_id", "true_root_cause", "department"])
         writer.writeheader()
         writer.writerows(gt_rows)
 
-    import_res = import_complaints_csv(db_path, COMPLAINTS_CSV)
+    import_res = import_complaints_csv(db_path, complaints_target)
     return {
         "status": "generated_and_imported",
         "generated_rows": len(complaint_rows),
